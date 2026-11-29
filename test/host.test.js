@@ -10,10 +10,13 @@ const C = { provider: 'claude-code', model: 'claude-opus-5-5' }
 
 /**
  * @param {object} config - plugin config.
- * @param {{ policy?: object[], policies?: Record<string, object[]>, rejection?: number }} options
- *   `policy` applies to every known session; `policies` sets it per session id.
+ * @param {{ policy?: object[], policies?: Record<string, object[]>, rejection?: number,
+ *   selection?: { enabled: boolean, allowedModels: object[] }, seeded?: boolean }} options
+ *   `policy` applies to every known session; `policies` sets it per session id. `selection` is
+ *   what dsh-tool-subagent's settings service reports; leave it out for no service. `seeded`
+ *   marks root as continued from another chat.
  */
-function harness(config = {}, { policy, policies, rejection } = {}) {
+function harness(config = {}, { policy, policies, rejection, selection, seeded } = {}) {
   const listeners = {}
   const services = {}
   const disposers = []
@@ -21,7 +24,11 @@ function harness(config = {}, { policy, policies, rejection } = {}) {
   let rpc
   let context
   let projectionDisposed = false
-  const sessionObjects = { root: { header: {} }, root2: { header: {} } }
+  const appended = {}
+  const sessionObjects = { root: { header: { isSeeded: seeded === true } }, root2: { header: {} }, kid: { header: { origin: 'subagent', delegationDepth: 1 } } }
+  for (const [id, s] of Object.entries(sessionObjects)) {
+    s.append = (type, data) => { assert.equal(type, 'subagent/model-selection-policy'); appended[id] = data.allowedModels }
+  }
   const ctx = {
     logger: { warn(m) { warnings.push(m) } },
     on(event, fn, opts) {
@@ -38,6 +45,7 @@ function harness(config = {}, { policy, policies, rejection } = {}) {
     },
   }
   services.sessions = { get: (id) => sessionObjects[id] }
+  if (selection !== undefined) services.subagentModelSelection = { current: () => selection }
   services.sessionProjections = {
     register: async () => ({
       // The projection is read with the session object, never with an id.
@@ -45,7 +53,7 @@ function harness(config = {}, { policy, policies, rejection } = {}) {
         assert.equal(typeof session, 'object', 'stateOf must get the session object')
         const id = Object.keys(sessionObjects).find((k) => sessionObjects[k] === session)
         assert.ok(id !== undefined, 'stateOf got an unknown object')
-        return policies?.[id] ?? policy ?? null
+        return appended[id] ?? policies?.[id] ?? policy ?? null
       },
       dispose: async () => { projectionDisposed = true },
     }),
@@ -257,4 +265,48 @@ test('defaultModels with unsafe ids are dropped with a warning', async () => {
   const h = await harness({ defaultModels: [A, { provider: 'bad provider', model: 'm' }] }, { policy: [A] })
   assert.equal(h.warnings.length, 1)
   assert.deepEqual((await h.handler('status', { sessionId: 'root' })).value.models, [A])
+})
+
+test('a chat that has not started is offered the models it will record', async () => {
+  const h = await harness({}, { selection: { enabled: true, allowedModels: [A, B] } })
+  const st = await h.handler('status', { sessionId: 'fresh' })
+  assert.equal(st.value.source, 'pending')
+  assert.deepEqual(st.value.available, [A, B])
+  assert.equal((await h.handler('setModels', { sessionId: 'fresh', models: [B] })).ok, true)
+  await h.handler('setEnabled', { sessionId: 'fresh', enabled: true })
+  // The hooks never trust the pending list: only a recorded policy is used once the chat runs.
+  const fresh = { id: 'fresh', session: { header: {} }, options: {} }
+  assert.deepEqual(await runExec(h, exec(fresh, { prompt: 'x' })), { prompt: 'x' })
+})
+
+test('an empty list says why', async () => {
+  const on = { enabled: true, allowedModels: [A] }
+  const reason = async (h) => (await h.handler('status', { sessionId: 'root' })).value.reason
+  assert.equal(await reason(await harness({}, { selection: on, seeded: true })), 'seeded')
+  assert.equal(await reason(await harness({}, { selection: on })), 'started-before')
+  assert.equal(await reason(await harness({}, { selection: { enabled: false, allowedModels: [] } })), 'disabled')
+  assert.equal(await reason(await harness()), 'unknown')
+  assert.equal((await (await harness({}, { policy: [A], selection: on })).handler('status', { sessionId: 'root' })).value.reason, undefined)
+})
+
+test('an existing chat can be given the current models', async () => {
+  const on = { enabled: true, allowedModels: [A, B] }
+  const h = await harness({}, { selection: on, seeded: true })
+  const r = await h.handler('adoptPolicy', { sessionId: 'root' })
+  assert.equal(r.ok, true)
+  assert.equal(r.value.source, 'session')
+  assert.deepEqual(r.value.available, [A, B])
+  // Once recorded, the hooks use it.
+  await h.handler('setEnabled', { sessionId: 'root', enabled: true })
+  assert.deepEqual(await runExec(h, exec(h.root, { prompt: 'x' })), { prompt: 'x', ...A })
+  // A second call changes nothing.
+  assert.equal((await h.handler('adoptPolicy', { sessionId: 'root' })).ok, true)
+})
+
+test('adoptPolicy refuses subagent chats, unknown chats, and selection off', async () => {
+  const h = await harness({}, { selection: { enabled: true, allowedModels: [A] } })
+  assert.match((await h.handler('adoptPolicy', { sessionId: 'kid' })).error.message, /parent/)
+  assert.match((await h.handler('adoptPolicy', { sessionId: 'nope' })).error.message, /not loaded/)
+  const off = await harness({}, { selection: { enabled: false, allowedModels: [] } })
+  assert.match((await off.handler('adoptPolicy', { sessionId: 'root' })).error.message, /is off/)
 })

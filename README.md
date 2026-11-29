@@ -58,7 +58,15 @@ State is kept in memory per session. A restart puts every session back to the co
 
 The menu lists the session's **subagent model-selection policy**: the `allowedModels` of `subagent-model-selection-settings`, copied into the session when it was created. DSH refuses any other route for that session, so the plugin never selects or rewrites to one. A selected model the session does not allow (from `defaultModels`, say) is shown under "Not allowed in this session (ignored)" and is not used.
 
-The policy is only recorded when `subagent-model-selection-settings` has `enabled: true`. Without a policy, DSH lets a child run only on the parent's own route, so the menu is empty and the plugin rewrites nothing.
+DSH records that list once, when a fresh chat's first agent starts, and only while `subagent-model-selection-settings` has `enabled: true`. Without it, DSH lets a child run only on the parent's own route, so the menu is empty, says why, and the plugin rewrites nothing. A chat gets no list when:
+
+- it started before `enabled: true` was set, or was imported;
+- it was continued or forked from another chat (DSH marks it as seeded);
+- selection is off.
+
+Start a new chat to get the current list. A chat that has not sent its first message yet shows the list it is about to get.
+
+For an existing chat in the first two cases, the menu has **Use the allowed models in this chat**. It records the current `allowedModels` in that chat, the same event DSH writes at the start of a fresh chat. This is permanent: DSH keeps the first list a chat records, so a later change to `allowedModels` does not reach that chat. Subagents started afterwards inherit it; ones that already exist do not. It is never done without the click.
 
 To offer models, set this in your profile's `cordis.patch.yml`, then start a new session:
 

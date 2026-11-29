@@ -66,3 +66,17 @@ test('the first model ticked stays the default', () => {
   assert.deepEqual(afterA, [B, A])
   assert.deepEqual(plugin.nextModels(afterA, B), [A])
 })
+
+test('the empty-menu hint follows the reason', () => {
+  assert.match(plugin.emptyHint('seeded'), /continued from another one/)
+  assert.match(plugin.emptyHint('started-before'), /started before/)
+  assert.match(plugin.emptyHint('disabled'), /is off/)
+  assert.equal(plugin.emptyHint(undefined), plugin.emptyHint('unknown'))
+})
+
+test('the add-models button shows only when the chat just lacks a list', () => {
+  assert.equal(plugin.canAdopt('seeded'), true)
+  assert.equal(plugin.canAdopt('started-before'), true)
+  assert.equal(plugin.canAdopt('disabled'), false)
+  assert.equal(plugin.canAdopt(undefined), false)
+})
