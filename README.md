@@ -4,7 +4,7 @@ A DSH plugin that adds a **Delegate** chip to the chat composer, next to Vision.
 
 - the main agent is told that delegation mode is on and which models it may use;
 - every `subagent` call it makes runs on one of the models you selected;
-- optionally (**Strict**), the main agent's own DSH file-writing and shell tools are denied, so it has to delegate.
+- optionally (**Strict**), the main agent's own DSH file-writing, shell and code-running tools are denied, so it has to delegate. Claude Code's built-in tools are not covered; see [Limits](#limits).
 
 When the chip is off, the plugin does nothing. Subagents are never affected.
 
@@ -22,25 +22,29 @@ There is no build step: `lib/` is the shipped code.
 
 ## Use
 
-1. Click **Delegate** in the composer to turn it on for the current session. If no model is selected yet, the first available one is picked.
-2. Click the arrow next to it to pick models (several are allowed) and to turn **Strict** on or off. The chip shows the selection, e.g. `Delegate · 2 models`.
-3. The first selected model is the default. The menu marks it when more than one is selected.
+1. Click **Delegate** in the composer to turn it on for the current session. If no allowed model is selected yet, the first allowed one is picked.
+2. Click the arrow next to it to pick models (several are allowed) and to turn **Strict** on or off. The chip shows the selection, e.g. `Delegate · 2 models`. On a narrow composer it shows only the icon.
+3. The first model you tick is the default. The menu marks it when more than one is selected.
 
 What happens to each `subagent` call from the main agent:
 
 | The call names | Result |
 |---|---|
-| no `provider`/`model` | runs on the first selected model |
+| no `provider`/`model` | runs on the default model |
 | a selected model | kept |
-| any other model | replaced by the first selected model; the tool result says so |
+| any other model, or only one of `provider`/`model` | replaced by the default model; the tool result says so |
 
-State is kept in memory per session. A restart puts every session back to the config defaults.
+If the chip is on but no model is selected (none allowed, or you unticked them all), calls are not rewritten and the note tells the main agent so.
+
+State is kept in memory per session. A restart puts every session back to the config defaults. The chip fetches the state again when its window regains focus, so two windows on one session stay close to in sync.
 
 ## Which models can be selected
 
-The menu lists the session's **subagent model-selection policy**: the `allowedModels` of `subagent-model-selection-settings`, copied into the session when it was created. DSH refuses any other route for that session, so the plugin does not offer one.
+The menu lists the session's **subagent model-selection policy**: the `allowedModels` of `subagent-model-selection-settings`, copied into the session when it was created. DSH refuses any other route for that session, so the plugin never selects or rewrites to one. A selected model the session does not allow (from `defaultModels`, say) is shown under "Not allowed in this session (ignored)" and is not used.
 
-To offer more models, add them to your profile's `cordis.patch.yml`, then start a new session:
+The policy is only recorded when `subagent-model-selection-settings` has `enabled: true`. Without a policy, DSH lets a child run only on the parent's own route, so the menu is empty and the plugin rewrites nothing.
+
+To offer models, set this in your profile's `cordis.patch.yml`, then start a new session:
 
 ```yaml
 - id: subagent-model-selection-settings
@@ -63,11 +67,10 @@ Set these in the profile's `cordis.patch.yml` under the `dsh-delegation-mode` en
 | Field | Default | Meaning |
 |---|---|---|
 | `defaultEnabled` | `false` | Chip state for a session nobody has toggled. |
-| `defaultModels` | `[]` | Models selected by default (`{ provider, model }` list). |
-| `models` | `[]` | Models to offer when a session has no recorded policy. Such a session can only delegate to its own route, so this is rarely useful. |
+| `defaultModels` | `[]` | Models selected by default (`{ provider, model }` list). Each session uses only the ones its policy allows. Ids may contain letters, digits and `._:@+-` (models also `/`); other entries are dropped with a warning. |
 | `defaultStrict` | `false` | Strict mode for a session nobody has toggled. |
 | `toolNames` | `["subagent"]` | Delegation tools whose calls get rewritten. `subagent_fork` takes no `provider`/`model`, so leave it out. |
-| `strictTools` | `write`, `edit`, `apply_patch`, `str_replace_editor`, `pwsh`, `bash`, `terminal_send` | Tools denied to the main agent in strict mode. |
+| `strictTools` | `write`, `edit`, `apply_patch`, `str_replace_editor`, `pwsh`, `bash`, `terminal_send`, `run_code` | Tools denied to the main agent in strict mode. `run_code` is the `ptc` preset's code runner. |
 | `noteText` | `""` | Replaces the note sent to the main agent. `{models}` and `{tool}` are filled in. |
 
 ## How it works
@@ -85,7 +88,9 @@ See [docs/spikes.md](docs/spikes.md) for the source references behind each choic
 
 ## Limits
 
-- **Strict mode does not cover Claude Code's built-in tools.** Claude's own Edit, Write and Bash run inside the Claude CLI and never reach DSH. Strict mode only denies DSH's tools, and tells Claude in the note not to edit or run commands itself. To enforce it for Claude, set oh-my-claude's `builtinTools` to leave out Edit, Write and Bash. That setting applies to every Claude session, not just delegating ones.
+- **Strict mode covers only the tools in `strictTools`.** Claude's own Edit, Write and Bash run inside the Claude CLI and never reach DSH. Strict mode denies DSH's named tools and tells Claude in the note not to edit or run commands with any other tool. To enforce it for Claude, set oh-my-claude's `builtinTools` to leave out Edit, Write and Bash. That setting applies to every Claude session, not just delegating ones.
+- **`workflow` is not rewritten or denied.** Its phases can name their own `provider` and `model`, and its agents run as children, which the plugin never touches. Strict mode leaves it alone because it is a form of delegation. Add `workflow` to `strictTools` if you want the main agent limited to `subagent`.
+- In a subagent's own chat the chip is hidden once the browser has loaded the parent session's subagent list. Before that it may show, but the host ignores it for children.
 - The tool-call card shows the arguments the model sent, not the rewritten ones. The child session shows the model it really ran on.
 - A Claude tool call made outside a live DSH turn skips DSH's hooks (oh-my-claude runs the tool directly). Delegation happens inside a turn, so this does not normally apply.
 
@@ -99,7 +104,7 @@ npm install
 npm run check
 ```
 
-`check` syntax-checks every file in `lib/` and runs the tests in `test/`: the pure logic (`core.test.js`) and the hooks and RPC channel through a fake DSH context (`host.test.js`).
+`check` syntax-checks every file in `lib/` and runs the tests in `test/`: the pure logic (`core.test.js`), the hooks and RPC channel through a fake DSH context (`host.test.js`), and the client bundle loaded through a stub module loader (`client.test.js`).
 
 ## Manual test checklist
 
@@ -109,11 +114,11 @@ Run these in a test folder after installing.
 2. Chip on with `opencode/deepseek-v4.1-flash`: same request. The child session shows `provider: opencode`.
 3. Two models selected: ask Claude to use the second one by name. It is kept. Ask for a model that is not selected: it is replaced, and the tool result says so.
 4. Concurrency limiter: select a Strata model and start two subagents. The baton still runs one at a time.
-5. Strict on: ask Claude to edit a file with DSH's `edit` tool. The edit is denied and it delegates. (Claude's built-in Edit is not covered; see Limits.)
+5. Strict on, with a main model that uses DSH's tools (a DeepSeek model, or Claude with `builtinTools` leaving out Edit, Write and Bash): ask it to edit a file. The `edit` call is denied and it delegates. With Claude's default `builtinTools` there is no DSH `edit` call to deny; check instead that Claude follows the note and delegates.
 6. A child that writes files is not denied.
 7. Two sessions open: toggling one does not change the other.
 8. Restart DSH: the chip goes back to the config defaults.
 
 ## License
 
-MIT. `lib/rpc-channel.js` is copied from [dsh-pause](https://github.com/better-er/dsh-pause) (MIT).
+MIT. `lib/rpc-channel.js` is adapted from [dsh-pause](https://github.com/better-er/dsh-pause) (MIT); its notice is in [LICENSE](LICENSE).

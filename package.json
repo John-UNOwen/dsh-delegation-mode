@@ -28,7 +28,7 @@
     "check": "node --check lib/index.js && node --check lib/core.js && node --check lib/rpc-channel.js && node --check lib/client.js && node --test test/*.test.js"
   },
   "engines": {
-    "node": "^22.19.0 || >=24.0.0",
+    "node": ">=24.9.0",
     "dsh": ">=0.2.2-rc.0 <0.3.0-0"
   },
   "dsh": {
@@ -44,10 +44,10 @@
     }
   },
   "peerDependencies": {
-    "@deepseek-ai/schemastery": "~3.18.4",
+    "@deepseek-ai/schemastery": "^3.18.4",
     "react": "^18.2.0"
   },
   "devDependencies": {
-    "@deepseek-ai/schemastery": "~3.18.4"
+    "@deepseek-ai/schemastery": "^3.18.4"
   }
 }

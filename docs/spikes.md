@@ -55,7 +55,7 @@ Consequences:
 
 - Only models in `allowedModels` (today: `opencode/deepseek-v4.1-flash`) can be used. To offer a Strata model, add it to `allowedModels` in the profile's `cordis.patch.yml`.
 - The policy is recorded when the session is created. A session created before a change to `allowedModels` keeps its old list.
-- The plugin config's `models` list is a fallback for a session with no recorded policy. Such a session can only select its parent's route, so selecting anything else there will fail in the subagent tool.
+- A session with no recorded policy can only select its parent's route, so the plugin offers nothing there and rewrites nothing. (An earlier `models` config fallback was removed for this reason.)
 
 ## Other findings
 
