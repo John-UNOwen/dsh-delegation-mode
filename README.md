@@ -30,6 +30,12 @@ Either way the plugin mounts itself through its own `cordis.patch.yml`; you don'
 
 To use models other than the session's own, turn on the subagent model policy as shown in [Which models can be selected](#which-models-can-be-selected).
 
+To update a GitHub install, use `update`: the profile's lockfile pins the commit, so running `add` again keeps the old one. Then restart DSH web.
+
+```powershell
+dsh plugin --profile web update dsh-delegation-mode
+```
+
 To uninstall:
 
 ```powershell
