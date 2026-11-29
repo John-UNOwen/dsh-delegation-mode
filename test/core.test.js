@@ -1,0 +1,100 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import {
+  Registry,
+  delegationNote,
+  depthOf,
+  parseRoutes,
+  replacedNote,
+  rewriteArgs,
+} from '../lib/core.js'
+
+const A = { provider: 'opencode', model: 'deepseek-v4.1-flash' }
+const B = { provider: 'strata-llm', model: 'qwen3.8-flash-next-iq3_xxs' }
+
+test('empty selection leaves the call unchanged', () => {
+  const args = Object.freeze({ prompt: 'x' })
+  const out = rewriteArgs(args, [])
+  assert.equal(out.changed, false)
+  assert.equal(out.args, args)
+})
+
+test('no provider or model uses the first selected model', () => {
+  const args = Object.freeze({ prompt: 'x', description: 'd' })
+  const out = rewriteArgs(args, [A, B])
+  assert.equal(out.changed, true)
+  assert.equal(out.replaced, undefined)
+  assert.deepEqual(out.args, { prompt: 'x', description: 'd', ...A })
+})
+
+test('a selected model is kept', () => {
+  const args = Object.freeze({ prompt: 'x', ...B, reasoning_effort: 'high' })
+  const out = rewriteArgs(args, [A, B])
+  assert.equal(out.changed, false)
+  assert.equal(out.args, args)
+})
+
+test('a model outside the selection is replaced and reported', () => {
+  const args = Object.freeze({ prompt: 'x', provider: 'claude-code', model: 'claude-opus-5-5', reasoning_effort: 'max' })
+  const out = rewriteArgs(args, [A, B])
+  assert.equal(out.changed, true)
+  assert.equal(out.replaced, 'claude-code/claude-opus-5-5')
+  assert.deepEqual(out.args, { prompt: 'x', ...A })
+})
+
+test('only one of provider/model counts as outside the selection', () => {
+  const out = rewriteArgs({ prompt: 'x', model: 'deepseek-v4.1-flash' }, [A])
+  assert.equal(out.replaced, '?/deepseek-v4.1-flash')
+  assert.deepEqual(out.args, { prompt: 'x', ...A })
+})
+
+test('empty strings count as missing', () => {
+  const out = rewriteArgs({ prompt: 'x', provider: '', model: '' }, [A])
+  assert.equal(out.replaced, undefined)
+  assert.deepEqual(out.args, { prompt: 'x', ...A })
+})
+
+test('parseRoutes checks entries and drops duplicates', () => {
+  assert.deepEqual(parseRoutes([A, { ...A }, B]), [A, B])
+  assert.throws(() => parseRoutes('x'))
+  assert.throws(() => parseRoutes([{ provider: 'p' }]))
+  assert.throws(() => parseRoutes([{ provider: '', model: 'm' }]))
+})
+
+test('depthOf reads header and options', () => {
+  assert.equal(depthOf({ session: { header: {} }, options: {} }), 0)
+  assert.equal(depthOf({ session: { header: { delegationDepth: 1 } }, options: {} }), 1)
+  assert.equal(depthOf({ session: { header: { delegationDepth: 0 } }, options: { subagentDepth: 2 } }), 2)
+  assert.equal(depthOf(undefined), 0)
+})
+
+test('delegationNote is empty when off and lists models when on', () => {
+  assert.equal(delegationNote({ enabled: false, models: [A], strict: false }, { toolName: 'subagent' }), '')
+  const on = delegationNote({ enabled: true, models: [A, B], strict: false }, { toolName: 'subagent' })
+  assert.match(on, /Delegation mode is on/)
+  assert.match(on, /opencode\/deepseek-v4\.1-flash, strata-llm\/qwen3\.8-flash-next-iq3_xxs/)
+  assert.doesNotMatch(on, /Strict/)
+  const strict = delegationNote({ enabled: true, models: [A], strict: true }, { toolName: 'subagent' })
+  assert.match(strict, /Strict mode is on/)
+})
+
+test('delegationNote override fills placeholders', () => {
+  const text = delegationNote({ enabled: true, models: [A], strict: false }, { toolName: 'subagent', override: 'Use {tool} with {models}.' })
+  assert.equal(text, 'Use subagent with opencode/deepseek-v4.1-flash.')
+})
+
+test('replacedNote names both routes', () => {
+  assert.match(replacedNote('x/y', A, [A, B]), /x\/y is not one of the selected models.*opencode\/deepseek-v4\.1-flash/)
+})
+
+test('Registry starts from defaults and keeps sessions apart', () => {
+  const reg = new Registry({ enabled: false, models: [A], strict: false })
+  assert.deepEqual(reg.get('s1'), { enabled: false, models: [A], strict: false })
+  reg.update('s1', { enabled: true })
+  reg.update('s1', { models: [B] })
+  assert.deepEqual(reg.get('s1'), { enabled: true, models: [B], strict: false })
+  assert.deepEqual(reg.get('s2'), { enabled: false, models: [A], strict: false })
+  const copy = reg.get('s1')
+  copy.models.push(A)
+  assert.deepEqual(reg.get('s1').models, [B])
+})

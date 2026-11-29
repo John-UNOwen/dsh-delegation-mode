@@ -1,0 +1,6 @@
+# Adds the Delegate chip (browser) and the subagent rewrite, delegation note and strict-mode
+# guard (host). Override any field from the profile's own cordis.patch.yml with an entry for
+# id dsh-delegation-mode.
+- insert:
+    - id: dsh-delegation-mode
+      name: dsh-delegation-mode
