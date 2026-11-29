@@ -12,13 +12,29 @@ Target: DSH 0.2.2 (web profile), with Claude as the main session through dsh-oh-
 
 ## Install
 
+`dsh plugin` passes its arguments to pnpm in the profile's folder, so any pnpm package spec works.
+
+From GitHub:
+
 ```powershell
-dsh plugin --profile web add github:<your-github>/dsh-delegation-mode
+dsh plugin --profile web add github:John-UNOwen/dsh-delegation-mode
 ```
 
-Then fully restart DSH.
+From a local clone (pnpm copies the folder, so run it again after you change the code):
 
-There is no build step: `lib/` is the shipped code.
+```powershell
+dsh plugin --profile web add "file:C:/path/to/dsh-delegation-mode"
+```
+
+Either way the plugin mounts itself through its own `cordis.patch.yml`; you don't need to edit the profile. Restart DSH web to load it. There is no build step: `lib/` is the shipped code.
+
+To use models other than the session's own, turn on the subagent model policy as shown in [Which models can be selected](#which-models-can-be-selected).
+
+To uninstall:
+
+```powershell
+dsh plugin --profile web remove dsh-delegation-mode
+```
 
 ## Use
 
