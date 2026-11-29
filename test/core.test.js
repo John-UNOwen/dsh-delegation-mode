@@ -90,11 +90,11 @@ test('replacedNote names both routes', () => {
 
 test('Registry starts from defaults and keeps sessions apart', () => {
   const reg = new Registry({ enabled: false, models: [A], strict: false })
-  assert.deepEqual(reg.get('s1'), { enabled: false, models: [A], strict: false })
+  assert.deepEqual(reg.get('s1'), { enabled: false, models: [A], strict: false, efforts: {} })
   reg.update('s1', { enabled: true })
   reg.update('s1', { models: [B] })
-  assert.deepEqual(reg.get('s1'), { enabled: true, models: [B], strict: false })
-  assert.deepEqual(reg.get('s2'), { enabled: false, models: [A], strict: false })
+  assert.deepEqual(reg.get('s1'), { enabled: true, models: [B], strict: false, efforts: {} })
+  assert.deepEqual(reg.get('s2'), { enabled: false, models: [A], strict: false, efforts: {} })
   const copy = reg.get('s1')
   copy.models.push(A)
   assert.deepEqual(reg.get('s1').models, [B])
@@ -124,4 +124,21 @@ test('a session back at the defaults is not kept', () => {
   assert.equal(r.size, 1)
   r.update('s', { enabled: false })
   assert.equal(r.size, 0)
+})
+
+test('a set effort goes on calls without one; the call\'s own effort is kept', () => {
+  const efforts = { 'opencode/deepseek-v4.1-flash': 'high' }
+  assert.deepEqual(rewriteArgs({ prompt: 'x' }, [A], efforts).args, { prompt: 'x', ...A, reasoning_effort: 'high' })
+  assert.deepEqual(rewriteArgs({ ...A }, [A], efforts).args, { ...A, reasoning_effort: 'high' })
+  const own = rewriteArgs({ ...A, reasoning_effort: 'low' }, [A], efforts)
+  assert.equal(own.changed, false)
+  // A replaced route drops the call's effort and takes the one set for the new route.
+  const swapped = rewriteArgs({ provider: 'x', model: 'y', reasoning_effort: 'max' }, [A], efforts)
+  assert.equal(swapped.args.reasoning_effort, 'high')
+  assert.equal(rewriteArgs({ provider: 'x', model: 'y', reasoning_effort: 'max' }, [B], efforts).args.reasoning_effort, undefined)
+})
+
+test('the note names the effort set for a model', () => {
+  const note = delegationNote({ enabled: true, models: [A], strict: false, efforts: { 'opencode/deepseek-v4.1-flash': 'high' } }, { toolName: 'subagent' })
+  assert.match(note, /opencode\/deepseek-v4\.1-flash \(reasoning effort high\)/)
 })

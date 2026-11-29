@@ -11,12 +11,14 @@ const C = { provider: 'claude-code', model: 'claude-opus-5-5' }
 /**
  * @param {object} config - plugin config.
  * @param {{ policy?: object[], policies?: Record<string, object[]>, rejection?: number,
- *   selection?: { enabled: boolean, allowedModels: object[] }, seeded?: boolean }} options
+ *   selection?: { enabled: boolean, allowedModels: object[] }, seeded?: boolean,
+ *   models?: Record<string, object> }} options
  *   `policy` applies to every known session; `policies` sets it per session id. `selection` is
  *   what dsh-tool-subagent's settings service reports; leave it out for no service. `seeded`
- *   marks root as continued from another chat.
+ *   marks root as continued from another chat. `models` maps `provider/model` to what the llm
+ *   service's resolveModelInfo returns; leave it out for no llm service.
  */
-function harness(config = {}, { policy, policies, rejection, selection, seeded } = {}) {
+function harness(config = {}, { policy, policies, rejection, selection, seeded, models } = {}) {
   const listeners = {}
   const services = {}
   const disposers = []
@@ -46,6 +48,15 @@ function harness(config = {}, { policy, policies, rejection, selection, seeded }
   }
   services.sessions = { get: (id) => sessionObjects[id] }
   if (selection !== undefined) services.subagentModelSelection = { current: () => selection }
+  if (models !== undefined) {
+    services.llm = {
+      resolveModelInfo: async (provider, model) => {
+        const info = models[`${provider}/${model}`]
+        if (info === undefined) throw new Error('unknown model')
+        return info
+      },
+    }
+  }
   services.sessionProjections = {
     register: async () => ({
       // The projection is read with the session object, never with an id.
@@ -309,4 +320,39 @@ test('adoptPolicy refuses subagent chats, unknown chats, and selection off', asy
   assert.match((await h.handler('adoptPolicy', { sessionId: 'nope' })).error.message, /not loaded/)
   const off = await harness({}, { selection: { enabled: false, allowedModels: [] } })
   assert.match((await off.handler('adoptPolicy', { sessionId: 'root' })).error.message, /is off/)
+})
+
+const EFFORTS = { reasoning: { efforts: [{ id: 'low', name: 'Low' }, { id: 'high', name: 'High' }], defaultEffort: 'low' } }
+
+test('status lists the efforts each allowed model accepts', async () => {
+  const h = await harness({}, { policy: [A, B], models: { 'opencode/deepseek-v4.1-flash': EFFORTS, 'strata-llm/qwen3.8-flash-next-iq3_xxs': {} } })
+  const st = (await h.handler('status', { sessionId: 'root' })).value
+  assert.deepEqual(st.effortChoices, { 'opencode/deepseek-v4.1-flash': { efforts: EFFORTS.reasoning.efforts, defaultEffort: 'low' } })
+})
+
+test('setEffort stores an accepted effort and the rewrite uses it', async () => {
+  const h = await harness({}, { policy: [A, B], models: { 'opencode/deepseek-v4.1-flash': EFFORTS } })
+  await h.handler('setEnabled', { sessionId: 'root', enabled: true })
+  const r = await h.handler('setEffort', { sessionId: 'root', ...A, effort: 'high' })
+  assert.equal(r.ok, true)
+  assert.deepEqual(r.value.efforts, { 'opencode/deepseek-v4.1-flash': 'high' })
+  assert.deepEqual(await runExec(h, exec(h.root, { prompt: 'x' })), { prompt: 'x', ...A, reasoning_effort: 'high' })
+  assert.match(h.note().text({ agent: h.root }), /reasoning effort high/)
+  // Back to the model's default.
+  await h.handler('setEffort', { sessionId: 'root', ...A, effort: null })
+  assert.deepEqual(await runExec(h, exec(h.root, { prompt: 'x' })), { prompt: 'x', ...A })
+})
+
+test('setEffort refuses efforts the model does not accept', async () => {
+  const h = await harness({}, { policy: [A, B], models: { 'opencode/deepseek-v4.1-flash': EFFORTS } })
+  assert.match((await h.handler('setEffort', { sessionId: 'root', ...A, effort: 'max' })).error.message, /accepts low, high/)
+  assert.match((await h.handler('setEffort', { sessionId: 'root', ...B, effort: 'high' })).error.message, /takes no reasoning effort/)
+  assert.match((await h.handler('setEffort', { sessionId: 'root', provider: 'x', model: 'y', effort: 'high' })).error.message, /not allowed/)
+  assert.equal((await h.handler('setEffort', { sessionId: 'root', ...A, effort: 'a b' })).ok, false)
+})
+
+test('defaultModels can carry a reasoning effort', async () => {
+  const h = await harness({ defaultEnabled: true, defaultModels: [{ ...A, reasoningEffort: 'high' }] }, { policy: [A] })
+  assert.deepEqual((await h.handler('status', { sessionId: 'root' })).value.efforts, { 'opencode/deepseek-v4.1-flash': 'high' })
+  assert.deepEqual(await runExec(h, exec(h.root, {})), { ...A, reasoning_effort: 'high' })
 })

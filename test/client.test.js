@@ -80,3 +80,13 @@ test('the add-models button shows only when the chat just lacks a list', () => {
   assert.equal(plugin.canAdopt('disabled'), false)
   assert.equal(plugin.canAdopt(undefined), false)
 })
+
+test('the effort picker lists the default first, then each effort', () => {
+  const opts = plugin.effortOptions({ efforts: [{ id: 'low', name: 'Low' }, { id: 'high', name: 'High' }], defaultEffort: 'low' })
+  assert.deepEqual(opts, [
+    { value: '', label: 'Default (Low)' },
+    { value: 'low', label: 'Low' },
+    { value: 'high', label: 'High' },
+  ])
+  assert.equal(plugin.effortOptions({ efforts: [{ id: 'x', name: 'X' }] })[0].label, 'Default effort')
+})

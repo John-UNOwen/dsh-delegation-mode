@@ -47,6 +47,7 @@ dsh plugin --profile web remove dsh-delegation-mode
 1. Click **Delegate** in the composer to turn it on for the current session. If no allowed model is selected yet, the first allowed one is picked.
 2. Click the arrow next to it to pick models (several are allowed) and to turn **Strict** on or off. The chip shows the selection, e.g. `Delegate · 2 models`. On a narrow composer it shows only the icon.
 3. The first model you tick is the default. The menu marks it when more than one is selected.
+4. A ticked model that accepts reasoning efforts gets a picker next to it. **Default** leaves the effort to the model; any other choice is what its subagents run at.
 
 What happens to each `subagent` call from the main agent:
 
@@ -57,6 +58,31 @@ What happens to each `subagent` call from the main agent:
 | any other model, or only one of `provider`/`model` | replaced by the default model; the tool result says so |
 
 If the chip is on but no model is selected (none allowed, or you unticked them all), calls are not rewritten and the note tells the main agent so.
+
+### Reasoning effort
+
+A subagent on an explicitly chosen model does not inherit the main chat's effort; DSH uses the model's own default. The picker changes that per model:
+
+| The call | Effort it runs at |
+|---|---|
+| names a selected model with its own `reasoning_effort` | the call's |
+| names a selected model without one | the one you picked, else the model's default |
+| is given or switched to the default model | the one you picked for that model, else its default; any effort the call named is dropped, since it belonged to another model |
+
+The choices come from the model's adapter (`llm.resolveModelInfo`). A model that declares no efforts shows no picker. For an OpenAI-compatible provider under `llm-pi-ai`, declare them on the model, mapping each DSH effort id to the value the server takes:
+
+```yaml
+opencode:
+  models:
+    - id: deepseek-v4.1-flash
+      reasoningEfforts:
+        off: null
+        low: low
+        medium: medium
+        high: high
+```
+
+Whether the server honours them is up to the provider.
 
 State is kept in memory per session. A restart puts every session back to the config defaults. The chip fetches the state again when its window regains focus, so two windows on one session stay close to in sync.
 
@@ -97,7 +123,7 @@ Set these in the profile's `cordis.patch.yml` under the `dsh-delegation-mode` en
 | Field | Default | Meaning |
 |---|---|---|
 | `defaultEnabled` | `false` | Chip state for a session nobody has toggled. |
-| `defaultModels` | `[]` | Models selected by default (`{ provider, model }` list). Each session uses only the ones its policy allows. Ids may contain letters, digits and `._:@+-` (models also `/`); other entries are dropped with a warning. |
+| `defaultModels` | `[]` | Models selected by default (`{ provider, model, reasoningEffort? }` list). `reasoningEffort` is the effort picked for that model. Each session uses only the ones its policy allows. Ids may contain letters, digits and `._:@+-` (models also `/`); other entries are dropped with a warning. |
 | `defaultStrict` | `false` | Strict mode for a session nobody has toggled. |
 | `toolNames` | `["subagent"]` | Delegation tools whose calls get rewritten. `subagent_fork` takes no `provider`/`model`, so leave it out. |
 | `strictTools` | `write`, `edit`, `apply_patch`, `str_replace_editor`, `pwsh`, `bash`, `terminal_send`, `run_code` | Tools denied to the main agent in strict mode. `run_code` is the `ptc` preset's code runner. |
@@ -108,7 +134,8 @@ Set these in the profile's `cordis.patch.yml` under the `dsh-delegation-mode` en
 | Part | Hook |
 |---|---|
 | Note to the main agent | `systemPrompt.context`. DSH sends it as part of the runtime-context snapshot, which oh-my-claude passes to Claude. It is sent again only when it changes. |
-| Model rewrite | `tools/execute` with `prepend: true`. It replaces `exec.arguments` before `dsh-subagent-concurrency-limit` reads the provider to pick a lane. |
+| Model rewrite | `tools/execute` with `prepend: true`. It replaces `exec.arguments` before `dsh-subagent-concurrency-limit` reads the provider to pick a lane. It also sets `reasoning_effort` as described above. |
+| Effort choices | `llm.resolveModelInfo(provider, model).reasoning`, cached for a minute per model. |
 | "Model was replaced" note | `tools/post-execute`, added to the subagent tool's result. |
 | Strict mode | `tools/pre-execute`, returns `deny` for the root agent only. |
 | Model list | the session's `subagentModelSelectionPolicy` projection, shared with dsh-tool-subagent. |
