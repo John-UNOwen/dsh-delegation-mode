@@ -4,9 +4,10 @@ A DSH plugin that adds a **Delegate** chip to the chat composer, next to Vision.
 
 - the main agent is told that delegation mode is on and which models it may use;
 - every `subagent` call it makes runs on one of the models you selected;
+- any other agent started in the chat, by `checkup`, `workflow` or any other tool, is switched to your default model when it is created;
 - optionally (**Strict**), the main agent's own DSH file-writing, shell and code-running tools are denied, so it has to delegate. Claude Code's built-in tools are not covered; see [Limits](#limits).
 
-When the chip is off, the plugin does nothing. Subagents are never affected.
+When the chip is off, the plugin does nothing. Subagents' own tool calls are never rewritten or denied.
 
 Target: DSH 0.2.2 (web profile), with Claude as the main session through dsh-oh-my-claude 1.7.x. It also works with any other main model.
 
@@ -69,7 +70,7 @@ A subagent on an explicitly chosen model does not inherit the main chat's effort
 | names a selected model without one | the one you picked, else the model's default |
 | is given or switched to the default model | the one you picked for that model, else its default; any effort the call named is dropped, since it belonged to another model |
 
-The choices come from the model's adapter (`llm.resolveModelInfo`). A model that declares no efforts shows no picker. For an OpenAI-compatible provider under `llm-pi-ai`, declare them on the model, mapping each DSH effort id to the value the server takes:
+The choices come from the model's adapter (`llm.resolveModelInfo`), the same list as the composer's effort menu. Under `llm-pi-ai`, a model whose id is in pi-ai's built-in catalog for that provider gets its efforts from there, so most imported models need nothing. A model that has no efforts shows no picker. For a model the catalog doesn't know, declare them on the model (or with the reasoning switch in the model's row in Settings → Models), mapping each DSH effort id to the value the server takes:
 
 ```yaml
 opencode:
@@ -136,6 +137,7 @@ Set these in the profile's `cordis.patch.yml` under the `dsh-delegation-mode` en
 | Note to the main agent | `systemPrompt.context`. DSH sends it as part of the runtime-context snapshot, which oh-my-claude passes to Claude. It is sent again only when it changes. |
 | Model rewrite | `tools/execute` with `prepend: true`. It replaces `exec.arguments` before `dsh-subagent-concurrency-limit` reads the provider to pick a lane. It also sets `reasoning_effort` as described above. |
 | Effort choices | `llm.resolveModelInfo(provider, model).reasoning`, cached for a minute per model. |
+| Agents started by other tools | `agent/created`, for a newly created child anywhere under the chat, except a fork seeded with its parent's history (`header.isSeeded`). A child not on a selected model gets `agent.model.select(...)` with the default model and its effort: the same `model/selection` event the composer's model switch writes. DSH fires the hook after the child's setup and before its first prompt. |
 | "Model was replaced" note | `tools/post-execute`, added to the subagent tool's result. |
 | Strict mode | `tools/pre-execute`, returns `deny` for the root agent only. |
 | Model list | the session's `subagentModelSelectionPolicy` projection, shared with dsh-tool-subagent. |
@@ -146,7 +148,12 @@ See [docs/spikes.md](docs/spikes.md) for the source references behind each choic
 ## Limits
 
 - **Strict mode covers only the tools in `strictTools`.** Claude's own Edit, Write and Bash run inside the Claude CLI and never reach DSH. Strict mode denies DSH's named tools and tells Claude in the note not to edit or run commands with any other tool. To enforce it for Claude, set oh-my-claude's `builtinTools` to leave out Edit, Write and Bash. That setting applies to every Claude session, not just delegating ones.
-- **`workflow` is not rewritten or denied.** Its phases can name their own `provider` and `model`, and its agents run as children, which the plugin never touches. Strict mode leaves it alone because it is a form of delegation. Add `workflow` to `strictTools` if you want the main agent limited to `subagent`.
+- **Tools that start their own agents** (`workflow`, dsh-inspect's `checkup`, `fix` and `review`, and others) are not rewritten or denied, but each agent they start is switched to your default model when it is created, even one a tool asked for by name. The tool's own output may still name the model it asked for; the child's chat shows the one it ran on. The default model always comes from your chat's allowed list.
+  - A fork (`subagent_fork`) that starts with a copy of the conversation keeps the parent's model, since its history may not fit or suit another model.
+  - A child that already runs on a selected model keeps it, and gets the effort you picked for that model if it has none of its own.
+  - If the default model takes no images, DSH replaces any image sent to a switched child with a text placeholder, so the child can't see it. Pick a default model that takes images if your tools send them.
+  - dsh-subagent-concurrency-limit picks each child's lane from its latest model switch before every step, so switched children still queue on their new provider's lane.
+- A child that existed before the chip was turned on keeps its model when it is resumed.
 - In a subagent's own chat the chip is hidden once the browser has loaded the parent session's subagent list. Before that it may show, but the host ignores it for children.
 - The tool-call card shows the arguments the model sent, not the rewritten ones. The child session shows the model it really ran on.
 - A Claude tool call made outside a live DSH turn skips DSH's hooks (oh-my-claude runs the tool directly). Delegation happens inside a turn, so this does not normally apply.
@@ -173,8 +180,9 @@ Run these in a test folder after installing.
 4. Concurrency limiter: select a Strata model and start two subagents. The baton still runs one at a time.
 5. Strict on, with a main model that uses DSH's tools (a DeepSeek model, or Claude with `builtinTools` leaving out Edit, Write and Bash): ask it to edit a file. The `edit` call is denied and it delegates. With Claude's default `builtinTools` there is no DSH `edit` call to deny; check instead that Claude follows the note and delegates.
 6. A child that writes files is not denied.
-7. Two sessions open: toggling one does not change the other.
-8. Restart DSH: the chip goes back to the config defaults.
+7. Chip on: ask Claude for a `checkup` (dsh-inspect) or a `workflow`. Each child chat shows `provider: opencode`.
+8. Two sessions open: toggling one does not change the other.
+9. Restart DSH: the chip goes back to the config defaults.
 
 ## License
 

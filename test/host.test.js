@@ -27,7 +27,7 @@ function harness(config = {}, { policy, policies, rejection, selection, seeded, 
   let context
   let projectionDisposed = false
   const appended = {}
-  const sessionObjects = { root: { header: { isSeeded: seeded === true } }, root2: { header: {} }, kid: { header: { origin: 'subagent', delegationDepth: 1 } } }
+  const sessionObjects = { root: { header: { isSeeded: seeded === true } }, root2: { header: {} }, kid: { header: { origin: 'subagent', delegationDepth: 1 } }, mid: { header: { origin: 'subagent', parentSession: 'root', delegationDepth: 1 } } }
   for (const [id, s] of Object.entries(sessionObjects)) {
     s.append = (type, data) => { assert.equal(type, 'subagent/model-selection-policy'); appended[id] = data.allowedModels }
   }
@@ -355,4 +355,99 @@ test('defaultModels can carry a reasoning effort', async () => {
   const h = await harness({ defaultEnabled: true, defaultModels: [{ ...A, reasoningEffort: 'high' }] }, { policy: [A] })
   assert.deepEqual((await h.handler('status', { sessionId: 'root' })).value.efforts, { 'opencode/deepseek-v4.1-flash': 'high' })
   assert.deepEqual(await runExec(h, exec(h.root, {})), { ...A, reasoning_effort: 'high' })
+})
+
+/** A child agent with a fake model, as DSH announces it on agent/created. */
+function spawned(route, header = { origin: 'subagent', parentSession: 'root', delegationDepth: 1 }) {
+  const picks = []
+  const agent = {
+    id: 'c',
+    session: { header },
+    options: {},
+    model: { current: () => route, select: (s) => { picks.push(s) } },
+  }
+  return { agent, picks }
+}
+
+const created = (h, agent, source = 'startup') =>
+  Promise.all((h.listeners['agent/created'] ?? []).map((l) => l.fn({ agent, source })))
+
+test('a child started by another tool is switched to the default model', async () => {
+  const h = await harness({ defaultEnabled: true, defaultModels: [{ ...A, reasoningEffort: 'high' }, B] }, { policy: [A, B] })
+  const { agent, picks } = spawned(C)
+  await created(h, agent)
+  assert.deepEqual(picks, [{ ...A, reasoningEffort: 'high' }])
+})
+
+test('a child already on a selected model is left alone', async () => {
+  const h = await harness({ defaultEnabled: true, defaultModels: [A, B] }, { policy: [A, B] })
+  const { agent, picks } = spawned(B)
+  await created(h, agent)
+  assert.deepEqual(picks, [])
+})
+
+test('a grandchild is switched by its top-level chat', async () => {
+  const h = await harness({ defaultEnabled: true, defaultModels: [A] }, { policy: [A] })
+  const { agent, picks } = spawned(C, { origin: 'subagent', parentSession: 'mid', delegationDepth: 2 })
+  await created(h, agent)
+  assert.deepEqual(picks, [A])
+})
+
+test('children are left alone when delegation is off, on resume, for roots, and without a parent', async () => {
+  const off = await harness({ defaultModels: [A] }, { policy: [A] })
+  const one = spawned(C)
+  await created(off, one.agent)
+  assert.deepEqual(one.picks, [], 'chip off')
+
+  const h = await harness({ defaultEnabled: true, defaultModels: [A] }, { policy: [A] })
+  const two = spawned(C)
+  await created(h, two.agent, 'resume')
+  assert.deepEqual(two.picks, [], 'resumed child')
+  const three = spawned(C, {})
+  await created(h, three.agent)
+  assert.deepEqual(three.picks, [], 'top-level agent')
+  const four = spawned(C, { origin: 'subagent', parentSession: 'gone', delegationDepth: 1 })
+  await created(h, four.agent)
+  assert.deepEqual(four.picks, [], 'parent not loaded')
+})
+
+test('a failing switch is logged and does not fail the creation', async () => {
+  const h = await harness({ defaultEnabled: true, defaultModels: [A] }, { policy: [A] })
+  const { agent } = spawned(C)
+  agent.model.select = () => { throw new Error('boom') }
+  await created(h, agent)
+  assert.match(h.warnings.join('\n'), /could not switch child c.*boom/)
+})
+
+test('a forked child with its parent\'s history keeps the parent\'s model', async () => {
+  const h = await harness({ defaultEnabled: true, defaultModels: [A] }, { policy: [A] })
+  const { agent, picks } = spawned(C, { origin: 'subagent', parentSession: 'root', delegationDepth: 1, isSeeded: true })
+  await created(h, agent)
+  assert.deepEqual(picks, [])
+})
+
+test('compacted or cleared children are not switched again', async () => {
+  const h = await harness({ defaultEnabled: true, defaultModels: [A] }, { policy: [A] })
+  for (const source of ['compact', 'clear']) {
+    const { agent, picks } = spawned(C)
+    await created(h, agent, source)
+    assert.deepEqual(picks, [], source)
+  }
+})
+
+test('a child with no starting route gets the default model', async () => {
+  const h = await harness({ defaultEnabled: true, defaultModels: [A] }, { policy: [A] })
+  const { agent, picks } = spawned(undefined)
+  await created(h, agent)
+  assert.deepEqual(picks, [A])
+})
+
+test('a child on a selected model without an effort gets the one set for it', async () => {
+  const h = await harness({ defaultEnabled: true, defaultModels: [A, { ...B, reasoningEffort: 'high' }] }, { policy: [A, B] })
+  const plain = spawned(B)
+  await created(h, plain.agent)
+  assert.deepEqual(plain.picks, [{ ...B, reasoningEffort: 'high' }])
+  const own = spawned({ ...B, reasoningEffort: 'low' })
+  await created(h, own.agent)
+  assert.deepEqual(own.picks, [], 'the child\'s own effort is kept')
 })

@@ -2,6 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
   Registry,
+  childSelection,
   delegationNote,
   depthOf,
   filterRoutes,
@@ -141,4 +142,17 @@ test('a set effort goes on calls without one; the call\'s own effort is kept', (
 test('the note names the effort set for a model', () => {
   const note = delegationNote({ enabled: true, models: [A], strict: false, efforts: { 'opencode/deepseek-v4.1-flash': 'high' } }, { toolName: 'subagent' })
   assert.match(note, /opencode\/deepseek-v4\.1-flash \(reasoning effort high\)/)
+})
+
+test('childSelection keeps a selected route and switches any other', () => {
+  assert.equal(childSelection(A, [A, B]), undefined)
+  assert.deepEqual(childSelection({ provider: 'x', model: 'y' }, [A, B], { 'opencode/deepseek-v4.1-flash': 'max' }), { ...A, reasoningEffort: 'max' })
+  assert.deepEqual(childSelection(undefined, [B]), B)
+  assert.equal(childSelection({ provider: 'x', model: 'y' }, []), undefined)
+})
+
+test('childSelection adds the set effort to a matching route without one', () => {
+  const efforts = { 'opencode/deepseek-v4.1-flash': 'max' }
+  assert.deepEqual(childSelection(A, [A], efforts), { ...A, reasoningEffort: 'max' })
+  assert.equal(childSelection({ ...A, reasoningEffort: 'low' }, [A], efforts), undefined)
 })
