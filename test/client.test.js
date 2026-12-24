@@ -72,7 +72,7 @@ function findBy(tree, match) {
 }
 
 /** Render the chip directly, with the stub hooks keeping its state between renders. */
-function mountChip(rpc, { effects = false } = {}) {
+function mountChip(rpc, { effects = false, generation } = {}) {
   const slots = []
   let cursor = 0
   mountedHooks = {
@@ -85,7 +85,7 @@ function mountChip(rpc, { effects = false } = {}) {
   }
   const render = () => {
     cursor = 0
-    const tree = plugin.DelegateChip({ rpc, sessionId: 'root' })
+    const tree = plugin.DelegateChip({ rpc, sessionId: 'root', generation })
     for (const run of mountedHooks.effects?.splice(0) ?? []) run()
     return tree
   }
@@ -212,17 +212,22 @@ test('a change waits for the answer to the change before it', async () => {
 const STATE = { enabled: true, models: [A], stale: [B], strict: false, efforts: {}, effortChoices: {}, available: [A], source: 'settings' }
 
 /** A mounted chip with effects, a stub document, and an RPC answered from `answers` by method. */
-async function liveChip(answers) {
-  globalThis.document = { visibilityState: 'visible', getElementById: () => ({}), addEventListener() {}, removeEventListener() {} }
-  Object.assign(window, { addEventListener() {}, removeEventListener() {} })
+async function liveChip(answers, { generation } = {}) {
+  const heard = {}
+  const target = {
+    addEventListener(type, fn) { heard[type] = fn },
+    removeEventListener(type) { delete heard[type] },
+  }
+  globalThis.document = { visibilityState: 'visible', getElementById: () => ({}), ...target }
+  Object.assign(window, target)
   const sent = []
   const chip = mountChip({
     call: async (_channel, method, payload) => { sent.push({ method, payload }); return answers[method] },
-  }, { effects: true })
+  }, { effects: true, generation })
   const settle = async () => { for (let i = 0; i < 5; i++) { chip.render(); await new Promise((r) => setTimeout(r, 0)) } }
   await settle()
   const alert = () => findBy(chip.render(), (n) => n.props.role === 'alert')?.children[0]
-  return { ...chip, sent, settle, alert }
+  return { ...chip, sent, settle, alert, heard }
 }
 
 test('a refused change keeps its message after the state is read again', async () => {
@@ -241,12 +246,61 @@ test('a refused change keeps its message after the state is read again', async (
 })
 
 test('unticking an ignored model asks the host to drop it, not to store a list', async () => {
-  const value = { ...STATE, enabled: false, models: [] }
-  const chip = await liveChip({ status: { ok: true, value }, dropStale: { ok: true, value: { ...value, stale: [] } } })
+  const C = { provider: 'x', model: 'y' }
+  const value = { ...STATE, enabled: false, models: [], stale: [B, C] }
+  const chip = await liveChip({ status: { ok: true, value }, dropStale: { ok: true, value: { ...value, stale: [C] } } })
   chip.caret().props.onClick()
   await chip.settle()
   const group = findBy(chip.render(), (n) => n.props['aria-label'] === 'Not in allowedModels')
   findBy(group, (n) => n.type === 'input').props.onChange()
   await chip.settle()
-  assert.deepEqual(chip.sent.filter((c) => c.method !== 'status'), [{ method: 'dropStale', payload: { sessionId: 'root' } }])
+  assert.deepEqual(chip.sent.filter((c) => c.method !== 'status'), [{ method: 'dropStale', payload: { sessionId: 'root', ...B } }])
+})
+
+const statusReads = (chip) => chip.sent.filter((c) => c.method === 'status').length
+
+test('the chip reads the state again when its window comes back', async () => {
+  const chip = await liveChip({ status: { ok: true, value: STATE } })
+  assert.equal(statusReads(chip), 1)
+  chip.heard.focus()
+  await chip.settle()
+  assert.equal(statusReads(chip), 2)
+  document.visibilityState = 'hidden'
+  chip.heard.visibilitychange()
+  await chip.settle()
+  assert.equal(statusReads(chip), 2, 'not while hidden')
+  document.visibilityState = 'visible'
+  chip.heard.visibilitychange()
+  await chip.settle()
+  assert.equal(statusReads(chip), 3)
+})
+
+test('the chip reads the state again when the host connection is back', async () => {
+  let current = { id: 1 }
+  let changed
+  const generation = { getSnapshot: () => current, subscribe: (fn) => { changed = fn; return () => { changed = undefined } } }
+  const chip = await liveChip({ status: { ok: true, value: STATE } }, { generation })
+  current = undefined
+  changed()
+  await chip.settle()
+  assert.equal(statusReads(chip), 1, 'not while the connection is down')
+  current = { id: 2 }
+  changed()
+  await chip.settle()
+  assert.equal(statusReads(chip), 2)
+})
+
+test('the open menu asks again while an effort list is still being read', async (t) => {
+  const answers = { status: { ok: true, value: { ...STATE, effortsPending: true } } }
+  const chip = await liveChip(answers)
+  chip.caret().props.onClick()
+  await chip.settle()
+  const before = statusReads(chip)
+  answers.status = { ok: true, value: { ...STATE, effortsPending: false } }
+  await new Promise((r) => setTimeout(r, 1100))
+  await chip.settle()
+  assert.equal(statusReads(chip), before + 1)
+  await new Promise((r) => setTimeout(r, 1100))
+  await chip.settle()
+  assert.equal(statusReads(chip), before + 1, 'and stops once it has the list')
 })

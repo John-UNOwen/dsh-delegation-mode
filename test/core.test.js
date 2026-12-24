@@ -286,3 +286,10 @@ test('childSelection adds the set effort to a matching route without one', () =>
   assert.deepEqual(childSelection(A, [A], efforts), { ...A, reasoningEffort: 'max' })
   assert.equal(childSelection({ ...A, reasoningEffort: 'low' }, [A], efforts), undefined)
 })
+
+test('an override keeps ids with replacement patterns as they are', () => {
+  for (const model of ['m$&x', "m$'x", 'm$`x', 'm$1x', 'm{tool}x']) {
+    const text = delegationNote({ enabled: true, models: [{ provider: 'p', model }], strict: false }, { toolName: 'sub$&agent', override: 'a {models} b {tool} c' })
+    assert.equal(text, `a p/${model} b sub$&agent c`)
+  }
+})

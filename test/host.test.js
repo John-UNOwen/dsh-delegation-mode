@@ -18,9 +18,10 @@ const D = { provider: 'claude-code', model: 'claude-fable-5-1[1m]' }
  *   `policy` applies to every known session; `policies` sets it per session id. `selection` is
  *   what dsh-tool-subagent's settings service reports; leave it out for no service. `seeded`
  *   marks root as continued from another chat. `models` maps `provider/model` to what the llm
- *   service's resolveModelInfo returns; leave it out for no llm service.
+ *   service's resolveModelInfo returns; leave it out for no llm service. `settings` replaces the
+ *   settings service itself. `tools` maps a tool name to its definition.
  */
-function harness(config = {}, { policy, policies, rejection, selection, seeded, models } = {}) {
+function harness(config = {}, { policy, policies, rejection, selection, seeded, models, settings, tools } = {}) {
   const listeners = {}
   const services = {}
   const disposers = []
@@ -45,8 +46,9 @@ function harness(config = {}, { policy, policies, rejection, selection, seeded, 
   const ctx = {
     logger: { warn(m) { warnings.push(m) } },
     on(event, fn, opts) {
+      // One array per event, as in cordis: `prepend` puts a listener before all earlier ones.
       const entry = { fn, prepend: opts?.prepend === true }
-      ;(listeners[event] ??= []).push(entry)
+      ;(listeners[event] ??= [])[entry.prepend ? 'unshift' : 'push'](entry)
       return () => { listeners[event] = listeners[event].filter((l) => l !== entry) }
     },
     inject(names, fn) {
@@ -69,6 +71,8 @@ function harness(config = {}, { policy, policies, rejection, selection, seeded, 
       },
     }
   }
+  if (settings !== undefined) services.subagentModelSelection = settings
+  if (tools !== undefined) services.tools = { get: (id) => tools[id] }
   if (models !== undefined) {
     services.llm = {
       resolveModelInfo: async (provider, model) => {
@@ -117,10 +121,9 @@ function harness(config = {}, { policy, policies, rejection, selection, seeded, 
     return { code, out }
   }
   const handler = async (method, payload) => JSON.parse((await send(method, payload)).out).result
-  // Runs the listeners the way cordis does: prepended ones first.
+  // Runs the listeners the way cordis does: in array order, on a copy taken at the start.
   const run = async (event, ...args) => {
-    const list = [...listeners[event] ?? []]
-    const ordered = [...list.filter((l) => l.prepend), ...list.filter((l) => !l.prepend)]
+    const ordered = [...listeners[event] ?? []]
     const last = args.pop()
     const step = (i) => (i < ordered.length ? ordered[i].fn(...args, () => step(i + 1)) : last())
     return step(0)
@@ -488,9 +491,10 @@ test('defaultModels accepts any non-empty id and warns only for duplicates', asy
 
 const EFFORTS = { reasoning: { efforts: [{ id: 'low', name: 'Low' }, { id: 'high', name: 'High' }], defaultEffort: 'low' } }
 
-test('status lists the efforts each allowed model accepts', async () => {
+test('status lists the efforts of the selected models', async () => {
   const h = await harness({}, { policy: [A, B], models: { 'opencode/deepseek-v4.1-flash': EFFORTS, 'strata-llm/qwen3.8-flash-next-iq3_xxs': {} } })
-  const st = (await h.handler('status', { sessionId: 'root' })).value
+  assert.deepEqual((await h.handler('status', { sessionId: 'root' })).value.effortChoices, {}, 'none selected')
+  const st = (await h.handler('setModels', { sessionId: 'root', models: [A, B] })).value
   assert.deepEqual(st.effortChoices, { [routeKey(A)]: { efforts: EFFORTS.reasoning.efforts, defaultEffort: 'low' } })
 })
 
@@ -542,7 +546,7 @@ test('setEffort says when the effort list cannot be read, not that the model tak
   assert.match(failed.error.message, /could not read the reasoning efforts for strata-llm\/qwen3\.8-flash-next-iq3_xxs right now/)
   assert.doesNotMatch(failed.error.message, /takes no reasoning effort/)
   // While the read is unknown, the picker is left out.
-  const st = (await h.handler('status', { sessionId: 'root' })).value
+  const st = (await h.handler('setModels', { sessionId: 'root', models: [A, B] })).value
   assert.deepEqual(st.effortChoices, { [routeKey(A)]: { efforts: EFFORTS.reasoning.efforts, defaultEffort: 'low' } })
 })
 
@@ -830,7 +834,10 @@ test('a model the saved list lacks is left out of the call and set on the child'
     assert.deepEqual(r.args, { prompt: 'x' }, 'no provider, model or effort reaches DSH')
     assert.deepEqual(r.picks, [{ ...B, reasoningEffort: 'low' }])
     assert.equal(r.decision.content, undefined, 'no note on a normal start')
-    assert.match(h.note().text({ agent: h.root }), /replaces the older one saved with this chat.*ignore it/)
+    assert.match(h.note().text({ agent: h.root }), policy !== undefined
+      ? /replaces the older one saved with this chat.*ignore it/
+      : /This chat has no saved list.*Ignore that tool/)
+    if (policy === undefined) assert.doesNotMatch(h.note().text({ agent: h.root }), /older/)
   }
 })
 
@@ -950,12 +957,12 @@ test('a failed call does not say what the subagent runs on', async () => {
 
 test('clearing an ignored model is not a choice to have none', async () => {
   const h = await harness({ defaultModels: [C] }, { policy: [A] })
-  const dropped = (await h.handler('dropStale', { sessionId: 'root' })).value
+  const dropped = (await h.handler('dropStale', { sessionId: 'root', ...C })).value
   assert.deepEqual([dropped.models, dropped.stale], [[], []])
   assert.deepEqual((await h.handler('setEnabled', { sessionId: 'root', enabled: true })).value.models, [A])
   // Nothing ignored: an emptied list stays the user's choice.
   await h.handler('setModels', { sessionId: 'root', models: [] })
-  assert.deepEqual((await h.handler('dropStale', { sessionId: 'root' })).value.models, [])
+  assert.deepEqual((await h.handler('dropStale', { sessionId: 'root', ...C })).value.models, [])
 })
 
 test('an effort the model stops reporting is no longer sent', async () => {
@@ -990,4 +997,90 @@ test('a slow effort lookup does not hold up calls or the chip', async () => {
   answer(EFFORTS)
   await new Promise((r) => setTimeout(r, 0))
   assert.deepEqual(await runExec(h, exec(h.root, { prompt: 'x' })), { prompt: 'x', ...A, reasoning_effort: 'high' })
+})
+
+test('dropStale removes only the ignored model it names', async () => {
+  const h = await harness({ defaultModels: [A, B, C] }, { policy: [A] })
+  const r = (await h.handler('dropStale', { sessionId: 'root', ...B })).value
+  assert.deepEqual([r.models, r.stale], [[A], [C]])
+  // A model that is allowed is not ignored, so it stays.
+  assert.deepEqual((await h.handler('dropStale', { sessionId: 'root', ...A })).value.models, [A])
+  assert.equal((await h.handler('dropStale', { sessionId: 'root' })).ok, false)
+})
+
+test('status looks up efforts only for selected models and ones with an effort', async () => {
+  const many = Array.from({ length: 20 }, (_, i) => ({ provider: 'p', model: `m${i}` }))
+  const looked = []
+  const models = {}
+  for (const { provider, model } of many) {
+    Object.defineProperty(models, `${provider}/${model}`, { get() { looked.push(model); return EFFORTS } })
+  }
+  const h = await harness({}, { policy: many, models })
+  await h.handler('status', { sessionId: 'root' })
+  assert.deepEqual(looked, [])
+  await h.handler('setModels', { sessionId: 'root', models: [many[3]] })
+  assert.deepEqual(looked, ['m3'])
+  await h.handler('setEffort', { sessionId: 'root', ...many[5], effort: 'high' })
+  assert.deepEqual(looked, ['m3', 'm5'])
+})
+
+test('status says when an effort lookup is still running', async () => {
+  let answer
+  const h = await harness({}, { policy: [A], models: { 'opencode/deepseek-v4.1-flash': new Promise((r) => { answer = r }) } })
+  const first = (await h.handler('setModels', { sessionId: 'root', models: [A] })).value
+  assert.deepEqual([first.effortsPending, first.effortChoices], [true, {}])
+  answer(EFFORTS)
+  await new Promise((r) => setTimeout(r, 0))
+  const second = (await h.handler('status', { sessionId: 'root' })).value
+  assert.equal(second.effortsPending, false)
+  assert.ok(second.effortChoices[routeKey(A)] !== undefined)
+})
+
+test('an effort id with any characters can be picked, and is shown on one line', async () => {
+  const id = 'very high+\nx'
+  const h = await harness({ defaultEnabled: true }, { policy: [A], models: { 'opencode/deepseek-v4.1-flash': { reasoning: { efforts: [{ id }] } } } })
+  assert.equal((await h.handler('setEffort', { sessionId: 'root', ...A, effort: id })).ok, true)
+  assert.equal((await runExec(h, exec(h.root, { prompt: 'x' }))).reasoning_effort, id)
+  assert.match(h.note().text({ agent: h.root }), /reasoning effort very high\+ x\)/)
+  assert.equal((await h.handler('setEffort', { sessionId: 'root', ...A, effort: '' })).ok, false)
+})
+
+test('a settings service without current() is reported, not shown as an empty list', async () => {
+  const none = await harness({}, { settings: {} })
+  const st = (await none.handler('status', { sessionId: 'root' })).value
+  assert.deepEqual([st.source, st.reason], ['none', 'unsupported'])
+  await none.handler('status', { sessionId: 'root' })
+  assert.equal(none.warnings.filter((w) => /subagentModelSelection\.current/.test(w)).length, 1)
+  const saved = (await (await harness({}, { settings: {}, policy: [A] })).handler('status', { sessionId: 'root' })).value
+  assert.deepEqual([saved.source, saved.available], ['session', [A]])
+})
+
+test('a subagent tool without model arguments gets none, and its child is switched', async () => {
+  const definition = (properties) => ({ subagent: { parameters: { type: 'object', properties } } })
+  const without = await harness({ defaultEnabled: true, defaultModels: [A] }, { policy: [A], selection: NOW, tools: definition({ prompt: {} }) })
+  const r = await delegate(without, { prompt: 'x' }, { saved: [] })
+  assert.deepEqual(r.args, { prompt: 'x' })
+  assert.deepEqual(r.picks, [A])
+  const note = without.note().text({ agent: without.root })
+  assert.match(note, /Subagents run on opencode\/deepseek-v4\.1-flash\. .*takes no `provider`/)
+  assert.doesNotMatch(note, /Pass `provider`/)
+  const having = await harness({ defaultEnabled: true, defaultModels: [A] }, { policy: [A], selection: NOW, tools: definition({ prompt: {}, provider: {}, model: {} }) })
+  assert.deepEqual((await delegate(having, { prompt: 'x' }, { saved: [A] })).args, { prompt: 'x', ...A })
+})
+
+test('a call naming only an effort gets the default model and that model\'s effort', async () => {
+  const h = await harness({ defaultEnabled: true, defaultModels: [A] }, { policy: [A], models: { 'opencode/deepseek-v4.1-flash': EFFORTS } })
+  assert.deepEqual(await runExec(h, exec(h.root, { prompt: 'x', reasoning_effort: 'max' })), { prompt: 'x', ...A })
+  await h.handler('setEffort', { sessionId: 'root', ...A, effort: 'low' })
+  assert.deepEqual(await runExec(h, exec(h.root, { prompt: 'x', reasoning_effort: 'max' })), { prompt: 'x', ...A, reasoning_effort: 'low' })
+})
+
+test('the saved list is read once per state read, however many models are selected', async () => {
+  const many = Array.from({ length: 50 }, (_, i) => ({ provider: 'p', model: `m${i}` }))
+  const h = await harness({ defaultEnabled: true, defaultModels: many }, { policy: many, selection: { enabled: true, allowedModels: many } })
+  const { apply: fold } = h.projection()
+  let folds = 0
+  h.projection().apply = (...args) => { folds++; return fold(...args) }
+  h.note().text({ agent: h.root })
+  assert.equal(folds, 1)
 })

@@ -23,7 +23,7 @@ Yes, during a live turn.
 
 ## 3. Hook order with the concurrency limiter
 
-`dsh-subagent-concurrency-limit/src/index.ts` registers two `tools/execute` listeners:
+The limiter is a separate plugin, not part of the DSH install above. In the web profile it is at `%USERPROFILE%\.dsh\profiles\web\node_modules\dsh-subagent-concurrency-limit`. Its `src/index.ts` registers two `tools/execute` listeners:
 
 - one with `{ prepend: true }` that only tracks tool time;
 - the lane listener, **without** `prepend`, which reads `exec.arguments.provider` to pick the lane.
