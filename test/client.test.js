@@ -22,7 +22,16 @@ const React = {
   useRef(initial) {
     return mountedHooks.slot({ current: initial }).value
   },
-  useEffect() {},
+  // Effects run only for a chip mounted with `effects`, after each render, when a dependency changed.
+  useEffect(fn, deps) {
+    if (mountedHooks.effects === undefined) return
+    const slot = mountedHooks.slot({})
+    if (slot.value.deps?.every((d, i) => d === deps[i])) return
+    mountedHooks.effects.push(() => {
+      slot.value.cleanup?.()
+      slot.value = { deps, cleanup: fn() }
+    })
+  },
 }
 
 globalThis.window = {
@@ -54,8 +63,8 @@ function applyWith({ subagentAddress } = {}) {
 
 function findBy(tree, match) {
   if (tree === null || typeof tree !== 'object') return undefined
-  if (match(tree)) return tree
-  for (const child of tree.children ?? []) {
+  if (tree.props !== undefined && match(tree)) return tree
+  for (const child of (tree.children ?? []).flat(Infinity)) {
     const found = findBy(child, match)
     if (found !== undefined) return found
   }
@@ -63,10 +72,11 @@ function findBy(tree, match) {
 }
 
 /** Render the chip directly, with the stub hooks keeping its state between renders. */
-function mountChip(rpc) {
+function mountChip(rpc, { effects = false } = {}) {
   const slots = []
   let cursor = 0
   mountedHooks = {
+    effects: effects ? [] : undefined,
     slot(initial) {
       const i = cursor++
       if (slots.length <= i) slots.push({ value: initial })
@@ -75,14 +85,16 @@ function mountChip(rpc) {
   }
   const render = () => {
     cursor = 0
-    return plugin.DelegateChip({ rpc, sessionId: 'root' })
+    const tree = plugin.DelegateChip({ rpc, sessionId: 'root' })
+    for (const run of mountedHooks.effects?.splice(0) ?? []) run()
+    return tree
   }
   const button = (className) => {
     const found = findBy(render(), (node) => node.type === 'button' && String(node.props.className).includes(className))
     assert.ok(found !== undefined, `no ${className} button`)
     return found
   }
-  return { render, main: () => button('ddm-main') }
+  return { render, main: () => button('ddm-main'), caret: () => button('ddm-caret') }
 }
 
 /** An RPC whose calls stay pending until the test answers them. */
@@ -141,27 +153,8 @@ test('the first model ticked stays the default', () => {
 })
 
 test('the empty-menu hint follows the reason', () => {
-  assert.match(plugin.emptyHint('seeded'), /continued from another one/)
-  assert.match(plugin.emptyHint('started-before'), /started before/)
   assert.match(plugin.emptyHint('disabled'), /is off/)
   assert.equal(plugin.emptyHint(undefined), plugin.emptyHint('unknown'))
-})
-
-test('the hint for an unloaded chat does not claim the chat is new', () => {
-  assert.match(plugin.UNLOADED_HINT, /not loaded in DSH yet/)
-  assert.match(plugin.UNLOADED_HINT, /has not started yet records/)
-  assert.match(plugin.UNLOADED_HINT, /existing chat has the list it recorded/)
-  // It is shown only while the allowed models are listed, never as an empty-menu reason.
-  assert.equal(plugin.unloadedHint('unloaded', [{ routes: [A] }]), plugin.UNLOADED_HINT)
-  assert.equal(plugin.unloadedHint('unloaded', []), undefined)
-  assert.equal(plugin.unloadedHint('none', [{ routes: [A] }]), undefined)
-})
-
-test('the add-models button shows only when the chat just lacks a list', () => {
-  assert.equal(plugin.canAdopt('seeded'), true)
-  assert.equal(plugin.canAdopt('started-before'), true)
-  assert.equal(plugin.canAdopt('disabled'), false)
-  assert.equal(plugin.canAdopt(undefined), false)
 })
 
 test('the effort picker lists the default first, then each effort', () => {
@@ -214,4 +207,46 @@ test('a change waits for the answer to the change before it', async () => {
   rpc.calls[1].resolve({ ok: true, value: state(false) })
   await new Promise((r) => setTimeout(r, 0))
   assert.equal(chip.main().props['aria-pressed'], false)
+})
+
+const STATE = { enabled: true, models: [A], stale: [B], strict: false, efforts: {}, effortChoices: {}, available: [A], source: 'settings' }
+
+/** A mounted chip with effects, a stub document, and an RPC answered from `answers` by method. */
+async function liveChip(answers) {
+  globalThis.document = { visibilityState: 'visible', getElementById: () => ({}), addEventListener() {}, removeEventListener() {} }
+  Object.assign(window, { addEventListener() {}, removeEventListener() {} })
+  const sent = []
+  const chip = mountChip({
+    call: async (_channel, method, payload) => { sent.push({ method, payload }); return answers[method] },
+  }, { effects: true })
+  const settle = async () => { for (let i = 0; i < 5; i++) { chip.render(); await new Promise((r) => setTimeout(r, 0)) } }
+  await settle()
+  const alert = () => findBy(chip.render(), (n) => n.props.role === 'alert')?.children[0]
+  return { ...chip, sent, settle, alert }
+}
+
+test('a refused change keeps its message after the state is read again', async () => {
+  const chip = await liveChip({ status: { ok: true, value: STATE }, setEnabled: { ok: false, error: { message: 'refused' } } })
+  chip.main().props.onClick()
+  await chip.settle()
+  assert.deepEqual(chip.sent.map((c) => c.method), ['status', 'setEnabled', 'status'])
+  assert.equal(chip.alert(), 'refused')
+  // It goes away once the menu was opened and closed.
+  chip.caret().props.onClick()
+  await chip.settle()
+  assert.equal(chip.alert(), 'refused')
+  chip.caret().props.onClick()
+  await chip.settle()
+  assert.equal(chip.alert(), undefined)
+})
+
+test('unticking an ignored model asks the host to drop it, not to store a list', async () => {
+  const value = { ...STATE, enabled: false, models: [] }
+  const chip = await liveChip({ status: { ok: true, value }, dropStale: { ok: true, value: { ...value, stale: [] } } })
+  chip.caret().props.onClick()
+  await chip.settle()
+  const group = findBy(chip.render(), (n) => n.props['aria-label'] === 'Not in allowedModels')
+  findBy(group, (n) => n.type === 'input').props.onChange()
+  await chip.settle()
+  assert.deepEqual(chip.sent.filter((c) => c.method !== 'status'), [{ method: 'dropStale', payload: { sessionId: 'root' } }])
 })

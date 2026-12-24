@@ -50,13 +50,15 @@ From the session's model-selection policy.
 - `dsh-session/src/fork.ts` `buildForkSeed`: a fork copies the source events through the fork boundary, so a continued or forked chat carries the source's `subagent/model-selection-policy` event. The projection fold (`dsh-session-projection/src/index.ts` `cellFor`) starts from `init` and applies every event, inherited ones included, so both projections read it. Only a fork of a chat that recorded no list has none.
 - `dsh-tool-subagent/src/model-selection.ts` `assertAllowedModelSelection`: any explicit `provider`/`model` outside that list fails with "child LLM route ... is not allowed for this Session".
 
-So the dropdown can only usefully offer the routes in the session's policy. The registry keys a unit by `key`. When a second definition registers the same key, it keeps the first definition and only adds a reference (`dsh-session-projection/src/index.ts` `register`, lines 407-422). Registering DSH's `subagentModelSelectionPolicy` key would therefore make DSH's own authorization read through this plugin's `apply` and state schema when the plugin loads first. The plugin registers its own host-only key instead: `dsh-delegation-mode/policy`, stateVersion 1. It folds the same `subagent/model-selection-policy` event, so both DSH's projection and the plugin's see the event a fresh chat records, the one the adopt button appends, and the one a fork copies.
+The menu offers the current `allowedModels` instead of this recorded list, and works around the check as described below. The registry keys a unit by `key`. When a second definition registers the same key, it keeps the first definition and only adds a reference (`dsh-session-projection/src/index.ts` `register`, lines 407-422). Registering DSH's `subagentModelSelectionPolicy` key would therefore make DSH's own authorization read through this plugin's `apply` and state schema when the plugin loads first. The plugin registers its own host-only key instead: `dsh-delegation-mode/policy`, stateVersion 1. It folds the same `subagent/model-selection-policy` event, so both DSH's projection and the plugin's see the event a fresh chat records and the one a fork copies.
 
 Consequences:
 
 - Only models in `allowedModels` (today: `opencode/deepseek-v4.1-flash`) can be used. To offer a Strata model, add it to `allowedModels` in the profile's `cordis.patch.yml`.
 - The policy is recorded when the session is created. A session created before a change to `allowedModels` keeps its old list.
-- A session with no recorded policy can only select its parent's route, so the plugin offers nothing there and rewrites nothing. (An earlier `models` config fallback was removed for this reason.)
+- A session with no recorded policy can only select its parent's route.
+- The policy is checked in `requestedAgentOptions` (`dsh-tool-subagent/lib/index.js`), and only when the call names a provider, model or effort. A call that names none creates the child on the parent's route, and `agent.model.select` on the child is not checked. That is how the plugin reaches models the saved policy lacks.
+- `agent/created` is awaited inside the tool body (`startActivation` → `agents.create` → `announce`), before the prompt is submitted, so the switch applies from the first step and `AsyncLocalStorage` set around the call reaches it.
 
 ## Other findings
 

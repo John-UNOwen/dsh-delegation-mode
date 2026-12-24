@@ -87,25 +87,32 @@ Whether the server honours them is up to the provider.
 
 A `defaultModels` effort is checked against the same list. If the model does not report it, or its list cannot be read, the plugin does not use it, logs a warning once for that model and effort, and leaves it out of the note. A failed or timed-out read is retried after 5 seconds.
 
+An effort you picked is dropped the same way, without a warning, once the model no longer reports it. Calls and the menu wait at most a quarter of a second for a model's list, then use the last one read.
+
 State is kept in memory per session. A restart puts every session back to the config defaults. At most 1000 sessions are remembered: past that the oldest session's state is dropped, with one warning in the DSH log. The chip fetches the state again when its window regains focus, so two windows on one session stay close to in sync.
 
 ## Which models can be selected
 
-The menu lists the session's **subagent model-selection policy**: the `allowedModels` of `subagent-model-selection-settings`, copied into the session when it was created. DSH refuses any other route for that session, so the plugin never selects or rewrites to one. A selected model the session does not allow (from `defaultModels`, say) is shown under "Not allowed in this session (ignored)" and is not used.
+The menu lists the `allowedModels` of `subagent-model-selection-settings` as they are now, in every chat: new, old, continued or imported. Change the setting and the next delegation in any chat follows it. A selected model that is not in it (from `defaultModels`, or removed since) is shown under "Not in allowedModels (ignored)" and is not used. If none of the selected models is left, the first allowed one is used; unticking an ignored model only removes it from the list.
+
+If a model is removed while a `subagent` call for it waits in the concurrency limiter's queue, that call fails and says so. Turning the chip off or unticking the model does not affect calls already waiting.
 
 Any non-empty `provider` and `model` ids are accepted, as in DSH's `assertAllowedModelRoutes`. The ids are stored and sent to DSH unchanged. Where an id is shown to the main agent (the note, a replaced-route tool result, an error), control characters and line breaks become spaces, runs of whitespace collapse, and a label longer than 200 characters is cut with `...`.
 
-DSH records that list once, when a fresh chat's first agent starts, and only while `subagent-model-selection-settings` has `enabled: true`. Without a recorded list, DSH lets a child run only on the parent's own route, so the menu is empty, says why, and the plugin rewrites nothing. A chat has no list when:
+### Chats with an older list
 
-- it started before `enabled: true` was set, or was imported;
-- it was continued or forked from a chat that had none. A continued or forked chat copies the source log through the fork point, including its `subagent/model-selection-policy` event, so it keeps the list the source recorded;
-- it started while selection was off.
+DSH itself works differently. It saves `allowedModels` in a chat when the chat starts, never updates that copy, and refuses a `subagent` call that names a model the copy lacks. A continued or forked chat copies the source's list too. This plugin works around that while the chip is on:
 
-Start a new chat to get the current list. A chat that has not sent its first message yet shows the list it is about to get.
+- a model the saved list has is named in the call, as usual;
+- for any other model in your settings, the plugin takes the model out of the call, so DSH creates the child on the chat's own model, then switches the child before its first prompt. If the switch fails, the call fails.
 
-For an existing chat in the first two cases, the menu has **Use the allowed models in this chat**. It records the current `allowedModels` in that chat, the same event DSH writes at the start of a fresh chat. This is permanent: DSH keeps the first list a chat records, so a later change to `allowedModels` does not reach that chat. Subagents created afterwards inherit it. An existing subagent with no list of its own picks it up when DSH next creates its agent (a resume, for example), because DSH copies the parent's list on `agent/created`. It is never done without the click.
+This deliberately bypasses DSH's rule that a chat keeps the list it started with. The limit is your current settings instead, so removing a model from `allowedModels` also stops delegating to it in old chats. With the chip off nothing changes: DSH applies the saved list.
 
-To offer models, set this in your profile's `cordis.patch.yml`, then start a new session:
+`list_subagent_models` is DSH's own tool and still shows the saved list. When the two differ, the note tells the main agent to go by the note.
+
+If selection is off (`enabled: false`) the menu falls back to the chat's saved list, and is empty when it has none. If selection is on but `allowedModels` is empty, the menu is empty in every chat and the plugin rewrites nothing. DSH then applies the chat's saved list to a model the main agent names itself.
+
+To offer models, set this in your profile's `cordis.patch.yml`, or use DSH's Subagent settings:
 
 ```yaml
 - id: subagent-model-selection-settings
@@ -119,8 +126,6 @@ To offer models, set this in your profile's `cordis.patch.yml`, then start a new
         model: qwen3.8-flash-next-iq3_xxs
 ```
 
-A session created before this change keeps its old list.
-
 ## Config
 
 Set these in the profile's `cordis.patch.yml` under the `dsh-delegation-mode` entry.
@@ -128,7 +133,7 @@ Set these in the profile's `cordis.patch.yml` under the `dsh-delegation-mode` en
 | Field | Default | Meaning |
 |---|---|---|
 | `defaultEnabled` | `false` | Chip state for a session nobody has toggled. |
-| `defaultModels` | `[]` | Models selected by default (`{ provider, model, reasoningEffort? }` list). `reasoningEffort` is the effort picked for that model and must be one the model reports: one it does not is dropped with a warning. Each session uses only the ones its policy allows. If none is usable, the first allowed model is used until a model list is chosen for that chat. Any non-empty `provider` and `model` ids work, as DSH accepts them. Duplicate entries are dropped with a warning. |
+| `defaultModels` | `[]` | Models selected by default (`{ provider, model, reasoningEffort? }` list). `reasoningEffort` is the effort picked for that model and must be one the model reports: one it does not is dropped with a warning. Only the ones in the current `allowedModels` are used. If none is usable, the first allowed model is used, unless every model was unticked for that chat. Any non-empty `provider` and `model` ids work, as DSH accepts them. Duplicate entries are dropped with a warning. |
 | `defaultStrict` | `false` | Strict mode for a session nobody has toggled. |
 | `toolNames` | `["subagent"]` | Delegation tools whose calls get rewritten. `subagent_fork` takes no `provider`/`model`, so leave it out. |
 | `strictTools` | `write`, `edit`, `apply_patch`, `str_replace_editor`, `pwsh`, `bash`, `terminal_send` | Tools denied to the main agent in strict mode. `run_code` is left out because in the `ptc` preset it is the only tool the main agent can call directly, so denying it would block delegation. Set it to `[]` to deny nothing. The note then says that no tools are configured to be denied. |
@@ -140,11 +145,12 @@ Set these in the profile's `cordis.patch.yml` under the `dsh-delegation-mode` en
 |---|---|
 | Note to the main agent | `systemPrompt.context`. DSH sends it as part of the runtime-context snapshot, which oh-my-claude passes to Claude. It is sent again only when it changes. |
 | Model rewrite | `tools/execute` with `prepend: true`. It replaces `exec.arguments` before `dsh-subagent-concurrency-limit` reads the provider to pick a lane. It also sets `reasoning_effort` as described above. |
-| Effort choices | `llm.resolveModelInfo(provider, model).reasoning`, cached for a minute per model. A failed or timed-out read is retried after 5 seconds, and the picker is left out until a read succeeds. |
+| Models the saved list lacks | A second `tools/execute` listener, kept innermost so the limiter still sees the provider, removes `provider`, `model` and `reasoning_effort` from the call after checking them with `llm.resolveCallConfig`. `agent/created` then calls `agent.model.select(...)` on the child. An `AsyncLocalStorage` ties each call to its own child, so parallel calls do not mix. |
+| Effort choices | `llm.resolveModelInfo(provider, model).reasoning`, cached for a minute per model. A failed or timed-out read is retried after 5 seconds, with the last list read used meanwhile. The picker is left out until a read has succeeded. |
 | Agents started by other tools | `agent/created`, for a newly created child anywhere under the chat, except a fork seeded with its parent's history (`header.isSeeded`). A child not on a selected model gets `agent.model.select(...)` with the default model and its effort: the same `model/selection` event the composer's model switch writes. DSH fires the hook after the child's setup and before its first prompt. |
-| "Model was replaced" note | `tools/post-execute`, added to the subagent tool's result. |
+| "Model was replaced" note | `tools/post-execute`, added to the subagent tool's result when the call succeeded. |
 | Strict mode | `tools/pre-execute`, returns `deny` for the root agent only. |
-| Model list | the plugin's own `dsh-delegation-mode/policy` projection, folding the session's `subagent/model-selection-policy` events. |
+| Model list | `subagentModelSelection.current()`, the live settings. The chat's saved list is read through the plugin's own `dsh-delegation-mode/policy` projection, which folds its `subagent/model-selection-policy` events. |
 | Chip | `conversation.input.right`, order 41 (Vision is 40), talking to the host over the `/dsh-delegation-mode` RPC channel. |
 
 See [docs/spikes.md](docs/spikes.md) for the source references behind each choice.
@@ -153,15 +159,14 @@ See [docs/spikes.md](docs/spikes.md) for the source references behind each choic
 
 - **Strict mode covers only the tools in `strictTools`.** Claude's own Edit, Write and Bash run inside the Claude CLI and never reach DSH. Strict mode denies DSH's named tools and tells Claude in the note not to edit or run commands with any other tool. An empty `strictTools` list denies nothing, and the note says so instead of listing tools as denied. To enforce it for Claude, set oh-my-claude's `builtinTools` to leave out Edit, Write and Bash. That setting applies to every Claude session, not just delegating ones.
 - **Strict mode leaves `run_code` callable.** In DSH's `ptc` preset, `run_code` is the only tool the main agent can call directly. Denying it would leave the main agent with no tool and block delegation, so it is not in the default `strictTools`. A `run_code` program can still touch files and processes directly under the OS sandbox, and DSH's hooks never see those operations. Tool calls the program makes with a denied tool still go through `tools/pre-execute` and are denied. The note tells the model not to use `run_code` to make changes, but nothing enforces that. Adding `run_code` to `strictTools` blocks delegation in a `ptc` chat.
-- **Tools that start their own agents** (`workflow`, dsh-inspect's `checkup`, `fix` and `review`, and others) are not rewritten or denied, but each agent they start is switched to your default model when it is created, even one a tool asked for by name. The tool's own output may still name the model it asked for; the child's chat shows the one it ran on. The default model always comes from your chat's allowed list.
+- **Tools that start their own agents** (`workflow`, dsh-inspect's `checkup`, `fix` and `review`, and others) are not rewritten or denied, but each agent they start is switched to your default model when it is created, even one a tool asked for by name. The tool's own output may still name the model it asked for; the child's chat shows the one it ran on. The default model always comes from your current `allowedModels`.
   - A fork (`subagent_fork`) that starts with a copy of the conversation keeps the parent's model, since its history may not fit or suit another model.
   - A child that already runs on a selected model keeps it, and gets the effort you picked for that model if it has none of its own.
   - If the default model takes no images, DSH replaces any image sent to a switched child with a text placeholder, so the child can't see it. Pick a default model that takes images if your tools send them.
-  - dsh-subagent-concurrency-limit picks each child's lane from its latest model switch before every step, so switched children still queue on their new provider's lane.
+  - dsh-subagent-concurrency-limit places these children on their new provider's lane at their first request, not before it. Its baton still makes them take turns. With the baton off, their first step is not counted against that lane's limit. Children of `subagent` calls are on the right lane from the start.
 - A child that existed before the chip was turned on keeps its model when it is resumed.
 - In a subagent's own chat the chip is hidden once the browser has loaded the parent session's subagent list. Before that it may show, but the host ignores it for children.
-- **A chat DSH has not loaded looks like one that has not started.** `sessions.get` returns only live sessions, so after a restart, or before DSH loads a chat, the chip cannot read the list that chat recorded. When selection is on, both cases show the current `allowedModels`, and the menu says the chat is not loaded. A chat that has not started records the current list when its first agent starts. An existing chat has the list it recorded, or none, which the chip shows once DSH loads the chat. A model picked in the meantime that is not on that list is shown as ignored.
-- The tool-call card shows the arguments the model sent, not the rewritten ones. The child session shows the model it really ran on.
+- The tool-call card shows the arguments the model sent, not the rewritten ones. A switched child may be labelled with the chat's own model, which it was created on. The child session shows the model it really ran on.
 - A Claude tool call made outside a live DSH turn skips DSH's hooks (oh-my-claude runs the tool directly). Delegation happens inside a turn, so this does not normally apply.
 
 ## Develop
@@ -189,7 +194,8 @@ Run these in a test folder after installing.
 7. A child that writes files is not denied.
 8. Chip on: ask Claude for a `checkup` (dsh-inspect) or a `workflow`. Each child chat shows `provider: opencode`.
 9. Two sessions open: toggling one does not change the other.
-10. Restart DSH: the chip goes back to the config defaults.
+10. In a chat started before a model was added to `allowedModels`: tick that model and delegate. The child's first request runs on it.
+11. Restart DSH: the chip goes back to the config defaults.
 
 ## License
 

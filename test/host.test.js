@@ -45,7 +45,9 @@ function harness(config = {}, { policy, policies, rejection, selection, seeded, 
   const ctx = {
     logger: { warn(m) { warnings.push(m) } },
     on(event, fn, opts) {
-      ;(listeners[event] ??= []).push({ fn, prepend: opts?.prepend === true })
+      const entry = { fn, prepend: opts?.prepend === true }
+      ;(listeners[event] ??= []).push(entry)
+      return () => { listeners[event] = listeners[event].filter((l) => l !== entry) }
     },
     inject(names, fn) {
       const scope = { effect: (f) => { const d = f(); if (typeof d === 'function') disposers.push(d) } }
@@ -58,7 +60,15 @@ function harness(config = {}, { policy, policies, rejection, selection, seeded, 
     },
   }
   services.sessions = { get: (id) => sessionObjects[id] }
-  if (selection !== undefined) services.subagentModelSelection = { current: () => selection }
+  if (selection !== undefined) {
+    services.subagentModelSelection = {
+      current() {
+        // As DSH does: selection that is on with no models is an error, not an empty list.
+        if (selection.enabled && selection.allowedModels.length === 0) throw new Error('enabled subagent model selection requires at least one allowed model')
+        return selection
+      },
+    }
+  }
   if (models !== undefined) {
     services.llm = {
       resolveModelInfo: async (provider, model) => {
@@ -234,9 +244,9 @@ test('defaultEnabled uses the first allowed model without a toggle', async () =>
 test('a chat that has not started yet gets the same first model', async () => {
   const h = await harness({ defaultEnabled: true }, { selection: { enabled: true, allowedModels: [A, B] } })
   const st = await h.handler('status', { sessionId: 'fresh' })
-  assert.equal(st.value.source, 'unloaded')
+  assert.equal(st.value.source, 'settings')
   assert.equal(st.value.enabled, true)
-  assert.deepEqual(st.value.models, [A], 'the unloaded list gets the same pick')
+  assert.deepEqual(st.value.models, [A], 'the same pick as a live chat')
 })
 
 test('an empty model list the user picked stays empty', async () => {
@@ -268,7 +278,7 @@ test('setModels rejects new routes outside the session policy', async () => {
   const h = await harness({}, { policy: [A] })
   const r = await h.handler('setModels', { sessionId: 'root', models: [B] })
   assert.equal(r.ok, false)
-  assert.match(r.error.message, /not allowed for this session/)
+  assert.match(r.error.message, /not in allowedModels/)
 })
 
 test('without a policy nothing is offered or rewritten', async () => {
@@ -282,7 +292,7 @@ test('without a policy nothing is offered or rewritten', async () => {
   assert.match(h.note().text({ agent: h.root }), /No subagent model is selected/)
 })
 
-test('a route id DSH accepts is offered, selected and adopted whole', async () => {
+test('a route id DSH accepts is offered and selected whole', async () => {
   const h = await harness({}, { policy: [A, D] })
   const on = await h.handler('setEnabled', { sessionId: 'root', enabled: true })
   assert.equal(on.ok, true)
@@ -292,20 +302,6 @@ test('a route id DSH accepts is offered, selected and adopted whole', async () =
   await h.handler('setModels', { sessionId: 'root', models: [D] })
   assert.match(h.note().text({ agent: h.root }), /claude-code\/claude-fable-5-1\[1m\]/)
   assert.deepEqual(await runExec(h, exec(h.root, { prompt: 'x' })), { prompt: 'x', ...D })
-
-  const seeded = await harness({}, { selection: { enabled: true, allowedModels: [A, D] }, seeded: true })
-  const adopted = await seeded.handler('adoptPolicy', { sessionId: 'root' })
-  assert.equal(adopted.ok, true)
-  // Adopting appends every allowed route, not a charset-filtered subset.
-  assert.deepEqual(seeded.appended.root, [A, D])
-  assert.deepEqual(adopted.value.available, [A, D])
-
-  // With only a bracket id, the old charset filter left nothing to adopt.
-  const bracketOnly = await harness({}, { selection: { enabled: true, allowedModels: [D] }, seeded: true })
-  const adoptedOnly = await bracketOnly.handler('adoptPolicy', { sessionId: 'root' })
-  assert.equal(adoptedOnly.ok, true)
-  assert.deepEqual(bracketOnly.appended.root, [D])
-  assert.deepEqual(adoptedOnly.value.available, [D])
 })
 
 test('ids shown to the model are one line in notes, results and errors', async () => {
@@ -403,8 +399,9 @@ test('the RPC caps stored sessions however many ids it is sent', async () => {
 
 test('the rewrite and the strict guard are prepended', async () => {
   const h = await harness()
-  assert.equal(h.listeners['tools/execute'].every((l) => l.prepend), true)
-  assert.equal(h.listeners['tools/pre-execute'].every((l) => l.prepend), true)
+  // Each hook has one prepended listener, plus the pair that starts unnamed children, which runs last.
+  assert.deepEqual(h.listeners['tools/execute'].map((l) => l.prepend), [true, false])
+  assert.deepEqual(h.listeners['tools/pre-execute'].map((l) => l.prepend).sort(), [false, true])
 })
 
 test('bad payloads are refused', async () => {
@@ -483,116 +480,10 @@ test('the policy projection folds the first valid event, leniently', async () =>
   assert.notEqual(state[0], routes[0])
 })
 
-test('adoptPolicy appends DSH\'s event and the plugin projection sees it', async () => {
-  const h = await harness({}, { selection: { enabled: true, allowedModels: [A, B] }, seeded: true })
-  assert.equal((await h.handler('status', { sessionId: 'root' })).value.source, 'none')
-  const r = await h.handler('adoptPolicy', { sessionId: 'root' })
-  assert.equal(r.ok, true)
-  assert.deepEqual(h.appended.root, [A, B], 'the event DSH records at chat start')
-  assert.equal(r.value.source, 'session')
-  assert.deepEqual(r.value.available, [A, B])
-})
-
 test('defaultModels accepts any non-empty id and warns only for duplicates', async () => {
   const h = await harness({ defaultEnabled: true, defaultModels: [D, D] }, { policy: [D] })
   assert.equal(h.warnings.length, 1)
   assert.deepEqual((await h.handler('status', { sessionId: 'root' })).value.models, [D])
-})
-
-test('a chat that has not started is offered the models it will record', async () => {
-  const h = await harness({}, { selection: { enabled: true, allowedModels: [A, B] } })
-  const st = await h.handler('status', { sessionId: 'fresh' })
-  assert.equal(st.value.source, 'unloaded')
-  assert.deepEqual(st.value.available, [A, B])
-  assert.equal((await h.handler('setModels', { sessionId: 'fresh', models: [B] })).ok, true)
-  await h.handler('setEnabled', { sessionId: 'fresh', enabled: true })
-  // The hooks never trust the unloaded settings: only a recorded policy is used once the chat runs.
-  const fresh = { id: 'fresh', session: { header: {} }, options: {} }
-  assert.deepEqual(await runExec(h, exec(fresh, { prompt: 'x' })), { prompt: 'x' })
-})
-
-test('an id DSH does not hold says unloaded, not that the chat has not started', async () => {
-  const h = await harness({}, { selection: { enabled: true, allowedModels: [A, B] } })
-  // sessions.get returns only live sessions, so a new chat and an existing chat whose log DSH has
-  // not loaded look the same from here. Neither is reported as started or not started.
-  const fresh = await h.handler('status', { sessionId: 'fresh' })
-  assert.equal(fresh.value.source, 'unloaded')
-  const existing = await h.handler('status', { sessionId: 'not-loaded-yet' })
-  assert.equal(existing.value.source, 'unloaded')
-  assert.deepEqual(existing.value.available, [A, B])
-  // A live chat without a policy did start, so it keeps its own reason.
-  const started = await h.handler('status', { sessionId: 'root' })
-  assert.equal(started.value.source, 'none')
-  assert.equal(started.value.reason, 'started-before')
-})
-
-test('an empty list says why', async () => {
-  const on = { enabled: true, allowedModels: [A] }
-  const reason = async (h) => (await h.handler('status', { sessionId: 'root' })).value.reason
-  assert.equal(await reason(await harness({}, { selection: on, seeded: true })), 'seeded')
-  assert.equal(await reason(await harness({}, { selection: on })), 'started-before')
-  assert.equal(await reason(await harness({}, { selection: { enabled: false, allowedModels: [] } })), 'disabled')
-  assert.equal(await reason(await harness()), 'unknown')
-  assert.equal((await (await harness({}, { policy: [A], selection: on })).handler('status', { sessionId: 'root' })).value.reason, undefined)
-})
-
-test('a continued or forked chat keeps the policy its copied log carries', async () => {
-  // DSH's buildForkSeed copies the source prefix, policy event included, so isSeeded alone must
-  // not mean "no list". Only a fork of a chat without a recorded list has none.
-  const copied = await harness({ defaultEnabled: true }, { policy: [A, B], seeded: true })
-  const st = (await copied.handler('status', { sessionId: 'root' })).value
-  assert.equal(st.source, 'session')
-  assert.deepEqual(st.available, [A, B])
-  assert.deepEqual(st.models, [A], 'the copied list supplies the first allowed model')
-  assert.deepEqual(await runExec(copied, exec(copied.root, { prompt: 'x' })), { prompt: 'x', ...A })
-
-  const none = await harness({}, { selection: { enabled: true, allowedModels: [A] }, seeded: true })
-  const empty = (await none.handler('status', { sessionId: 'root' })).value
-  assert.equal(empty.source, 'none')
-  assert.equal(empty.reason, 'seeded')
-  assert.deepEqual(empty.available, [])
-})
-
-test('a seeded chat picks the first allowed model once it adopts the policy', async () => {
-  const on = { enabled: true, allowedModels: [A, B] }
-  const h = await harness({ defaultEnabled: true }, { selection: on, seeded: true })
-  const before = await h.handler('status', { sessionId: 'root' })
-  assert.deepEqual(before.value.models, [], 'no policy yet, so there is nothing to pick')
-  assert.equal(before.value.reason, 'seeded')
-  const adopted = await h.handler('adoptPolicy', { sessionId: 'root' })
-  assert.equal(adopted.ok, true)
-  assert.deepEqual(adopted.value.models, [A], 'the adopted list becomes the selection')
-  assert.match(h.note().text({ agent: h.root }), /opencode\/deepseek-v4\.1-flash/)
-  assert.deepEqual(await runExec(h, exec(h.root, { prompt: 'x' })), { prompt: 'x', ...A })
-
-  // Same when the chip was turned on before the list arrived.
-  const early = await harness({}, { selection: on, seeded: true })
-  const beforeAdopt = await early.handler('setEnabled', { sessionId: 'root', enabled: true })
-  assert.deepEqual(beforeAdopt.value.models, [])
-  const later = await early.handler('adoptPolicy', { sessionId: 'root' })
-  assert.deepEqual(later.value.models, [A])
-})
-
-test('an existing chat can be given the current models', async () => {
-  const on = { enabled: true, allowedModels: [A, B] }
-  const h = await harness({}, { selection: on, seeded: true })
-  const r = await h.handler('adoptPolicy', { sessionId: 'root' })
-  assert.equal(r.ok, true)
-  assert.equal(r.value.source, 'session')
-  assert.deepEqual(r.value.available, [A, B])
-  // Once recorded, the hooks use it.
-  await h.handler('setEnabled', { sessionId: 'root', enabled: true })
-  assert.deepEqual(await runExec(h, exec(h.root, { prompt: 'x' })), { prompt: 'x', ...A })
-  // A second call changes nothing.
-  assert.equal((await h.handler('adoptPolicy', { sessionId: 'root' })).ok, true)
-})
-
-test('adoptPolicy refuses subagent chats, unknown chats, and selection off', async () => {
-  const h = await harness({}, { selection: { enabled: true, allowedModels: [A] } })
-  assert.match((await h.handler('adoptPolicy', { sessionId: 'kid' })).error.message, /parent/)
-  assert.match((await h.handler('adoptPolicy', { sessionId: 'nope' })).error.message, /not loaded/)
-  const off = await harness({}, { selection: { enabled: false, allowedModels: [] } })
-  assert.match((await off.handler('adoptPolicy', { sessionId: 'root' })).error.message, /is off/)
 })
 
 const EFFORTS = { reasoning: { efforts: [{ id: 'low', name: 'Low' }, { id: 'high', name: 'High' }], defaultEffort: 'low' } }
@@ -640,7 +531,7 @@ test('setEffort refuses efforts the model does not accept', async () => {
   const h = await harness({}, { policy: [A, B], models: { 'opencode/deepseek-v4.1-flash': EFFORTS, 'strata-llm/qwen3.8-flash-next-iq3_xxs': {} } })
   assert.match((await h.handler('setEffort', { sessionId: 'root', ...A, effort: 'max' })).error.message, /accepts low, high/)
   assert.match((await h.handler('setEffort', { sessionId: 'root', ...B, effort: 'high' })).error.message, /takes no reasoning effort/)
-  assert.match((await h.handler('setEffort', { sessionId: 'root', provider: 'x', model: 'y', effort: 'high' })).error.message, /not allowed/)
+  assert.match((await h.handler('setEffort', { sessionId: 'root', provider: 'x', model: 'y', effort: 'high' })).error.message, /not in allowedModels/)
   assert.equal((await h.handler('setEffort', { sessionId: 'root', ...A, effort: 'a b' })).ok, false)
 })
 
@@ -863,4 +754,240 @@ test('a child on a selected model without an effort gets the one set for it', as
   const own = spawned({ ...B, reasoningEffort: 'low' })
   await created(h, own.agent)
   assert.deepEqual(own.picks, [], 'the child\'s own effort is kept')
+})
+
+// ---- Models the chat's saved list lacks ------------------------------------------------------
+
+const NOW = { enabled: true, allowedModels: [A, B, C] }
+
+/**
+ * Run one `subagent` call through the hooks in DSH's order. `body` stands in for the tool: it
+ * refuses a named model the saved list lacks, as dsh-tool-subagent does, and creates the child.
+ */
+async function delegate(h, args, { saved = [], parentRoute = C, callId = 'c1', onChild } = {}) {
+  const e = exec(h.root, args, 'subagent', callId)
+  await h.run('tools/pre-execute', e, async () => ({ kind: 'accept' }))
+  const out = {}
+  const result = await h.run('tools/execute', e, async () => {
+    const { provider, model, reasoning_effort: reasoningEffort } = e.arguments
+    out.args = e.arguments
+    if (provider !== undefined && !saved.some((r) => r.provider === provider && r.model === model)) {
+      return { isError: true, content: [{ type: 'text', text: 'not allowed for this Session' }] }
+    }
+    await new Promise((r) => setTimeout(r, 1))
+    const child = spawned(provider === undefined ? parentRoute : { provider, model, reasoningEffort })
+    try { await created(h, child.agent) } catch (error) { return { isError: true, content: [{ type: 'text', text: error.message }] } }
+    out.picks = child.picks
+    await onChild?.()
+    return { content: [{ type: 'text', text: 'started subagent s1' }] }
+  })
+  const decision = await h.run('tools/post-execute', e, result, async () => ({ kind: 'accept' }))
+  return { ...out, result, decision }
+}
+
+test('every chat is offered the current allowed models, whatever list it saved', async () => {
+  for (const options of [{ policy: [A] }, { seeded: true }, {}]) {
+    const h = await harness({}, { ...options, selection: NOW })
+    const st = (await h.handler('status', { sessionId: 'root' })).value
+    assert.equal(st.source, 'settings')
+    assert.deepEqual(st.available, [A, B, C])
+    // A chat DSH has not loaded gets the same list, and there is no saved one to compare with.
+    const unloaded = (await h.handler('setEnabled', { sessionId: 'not-loaded', enabled: true })).value
+    assert.deepEqual(unloaded.available, [A, B, C])
+    assert.equal(unloaded.unsaved, false)
+  }
+})
+
+test('a model removed from the settings is no longer used in an old chat', async () => {
+  const h = await harness({ defaultEnabled: true, defaultModels: [A, B] }, { policy: [A, B], selection: { enabled: true, allowedModels: [B] } })
+  const st = (await h.handler('status', { sessionId: 'root' })).value
+  assert.deepEqual(st.models, [B])
+  assert.deepEqual(st.stale, [A])
+})
+
+test('with selection off the saved list is used, and an empty menu says why', async () => {
+  const off = { enabled: false, allowedModels: [] }
+  const saved = (await (await harness({}, { policy: [A], selection: off })).handler('status', { sessionId: 'root' })).value
+  assert.equal(saved.source, 'session')
+  assert.deepEqual(saved.available, [A])
+  const reason = async (h) => (await h.handler('status', { sessionId: 'root' })).value.reason
+  assert.equal(await reason(await harness({}, { selection: off })), 'disabled')
+  assert.equal(await reason(await harness()), 'unknown')
+})
+
+test('a model the saved list has is named in the call, as before', async () => {
+  const h = await harness({ defaultEnabled: true, defaultModels: [A] }, { policy: [A], selection: NOW })
+  const r = await delegate(h, { prompt: 'x' }, { saved: [A] })
+  assert.deepEqual(r.args, { prompt: 'x', ...A })
+  assert.deepEqual(r.picks, [])
+  assert.doesNotMatch(h.note().text({ agent: h.root }), /list_subagent_models/)
+})
+
+test('a model the saved list lacks is left out of the call and set on the child', async () => {
+  for (const policy of [[A], undefined]) {
+    const h = await harness({ defaultEnabled: true, defaultModels: [B] }, { policy, selection: NOW })
+    const r = await delegate(h, { prompt: 'x', reasoning_effort: 'low', ...B }, { saved: policy })
+    assert.deepEqual(r.args, { prompt: 'x' }, 'no provider, model or effort reaches DSH')
+    assert.deepEqual(r.picks, [{ ...B, reasoningEffort: 'low' }])
+    assert.equal(r.decision.content, undefined, 'no note on a normal start')
+    assert.match(h.note().text({ agent: h.root }), /replaces the older one saved with this chat.*ignore it/)
+  }
+})
+
+test('a named second model reaches the child, not the default', async () => {
+  const h = await harness({ defaultEnabled: true, defaultModels: [A, B, C] }, { policy: [A], selection: NOW })
+  assert.deepEqual((await delegate(h, { prompt: 'x', ...B }, { saved: [A] })).picks, [B])
+  // Already on the wanted model by inheritance: selecting it again is harmless and explicit.
+  assert.deepEqual((await delegate(h, { prompt: 'x', ...C }, { saved: [A] })).picks, [C])
+})
+
+test('parallel calls each reach their own child', async () => {
+  const h = await harness({ defaultEnabled: true, defaultModels: [A, B, C] }, { policy: [A], selection: NOW })
+  const [b, c, a] = await Promise.all([
+    delegate(h, { prompt: '1', ...B }, { saved: [A], callId: '1' }),
+    delegate(h, { prompt: '2', ...C }, { saved: [A], callId: '2' }),
+    delegate(h, { prompt: '3', ...A }, { saved: [A], callId: '3' }),
+  ])
+  assert.deepEqual([b.picks, c.picks, a.picks], [[B], [C], []])
+})
+
+test('only the call\'s own child takes its model', async () => {
+  const h = await harness({ defaultEnabled: true, defaultModels: [A, B] }, { policy: [A], selection: NOW })
+  // The child's turns run in the call's async context. What they start gets the default model.
+  const later = spawned(C, { origin: 'subagent', parentSession: 'mid', delegationDepth: 2 })
+  const sibling = spawned(C)
+  const r = await delegate(h, { prompt: 'x', ...B }, {
+    saved: [A],
+    onChild: async () => { await created(h, later.agent); await created(h, sibling.agent) },
+  })
+  assert.deepEqual(r.picks, [B])
+  assert.deepEqual(later.picks, [A])
+  assert.deepEqual(sibling.picks, [A])
+})
+
+test('a listener registered later still sees the model in the call', async () => {
+  const h = await harness({ defaultEnabled: true, defaultModels: [B] }, { policy: [A], selection: NOW })
+  // The limiter loads after this plugin and reads the provider to pick a lane.
+  const seen = []
+  h.listeners['tools/execute'].push({ fn: (e, next) => { seen.push(e.arguments.provider); return next() }, prepend: false })
+  const r = await delegate(h, { prompt: 'x' }, { saved: [A] })
+  assert.deepEqual(seen, [B.provider])
+  assert.deepEqual(r.args, { prompt: 'x' })
+  assert.equal(h.listeners['tools/execute'].length, 3, 'moving the listener does not add copies')
+})
+
+test('a child that cannot be switched fails the call', async () => {
+  const h = await harness({ defaultEnabled: true, defaultModels: [B] }, { policy: [A], selection: NOW })
+  const e = exec(h.root, { prompt: 'x' })
+  await h.run('tools/pre-execute', e, async () => ({ kind: 'accept' }))
+  await assert.rejects(h.run('tools/execute', e, async () => {
+    const { agent } = spawned(C)
+    agent.model.select = () => { throw new Error('boom') }
+    await created(h, agent)
+  }), /boom/)
+})
+
+test('a call whose child never appears says it may be on the wrong model', async () => {
+  const h = await harness({ defaultEnabled: true, defaultModels: [B] }, { policy: [A], selection: NOW })
+  const e = exec(h.root, { prompt: 'x', provider: 'x', model: 'y' })
+  await h.run('tools/pre-execute', e, async () => ({ kind: 'accept' }))
+  const result = await h.run('tools/execute', e, async () => ({ content: [] }))
+  const decision = await h.run('tools/post-execute', e, result, async () => ({ kind: 'accept' }))
+  assert.match(decision.content.at(-1).text, /x\/y is not one of the selected models.*could not be switched to strata-llm/)
+  assert.equal(h.warnings.length, 1)
+})
+
+test('removing the only picked model falls back to the first allowed one, not the chat\'s own', async () => {
+  const selection = { enabled: true, allowedModels: [A, B] }
+  const h = await harness({ defaultEnabled: true }, { policy: [A, B], selection })
+  await h.handler('setModels', { sessionId: 'root', models: [B] })
+  assert.deepEqual((await delegate(h, { prompt: 'x' }, { saved: [A, B] })).args, { prompt: 'x', ...B })
+  selection.allowedModels = [A]
+  assert.deepEqual((await delegate(h, { prompt: 'x' }, { saved: [A, B] })).args, { prompt: 'x', ...A })
+  const st = (await h.handler('status', { sessionId: 'root' })).value
+  assert.deepEqual([st.models, st.stale], [[A], [B]])
+  // The pick comes back with the model.
+  selection.allowedModels = [A, B]
+  assert.deepEqual((await h.handler('status', { sessionId: 'root' })).value.models, [B])
+})
+
+test('an emptied allowedModels does not bring the saved list back', async () => {
+  const h = await harness({ defaultEnabled: true }, { policy: [A], selection: { enabled: true, allowedModels: [] } })
+  const st = (await h.handler('status', { sessionId: 'root' })).value
+  assert.deepEqual([st.available, st.models, st.reason], [[], [], 'empty'])
+  assert.deepEqual(await runExec(h, exec(h.root, { prompt: 'x' })), { prompt: 'x' })
+  assert.match((await h.handler('setModels', { sessionId: 'root', models: [A] })).error.message, /allowedModels has no usable model/)
+})
+
+/** Run a call that waits, as in the limiter's queue, while `change` happens. */
+async function queued(h, change) {
+  h.listeners['tools/execute'].push({ fn: async (e, next) => { await change(); return next() }, prepend: false })
+  return delegate(h, { prompt: 'x' }, { saved: [A] })
+}
+
+test('a waiting call keeps its model when the chip is turned off or the model unticked', async () => {
+  for (const change of [['setEnabled', { enabled: false }], ['setModels', { models: [A] }]]) {
+    const h = await harness({ defaultEnabled: true, defaultModels: [B] }, { policy: [A], selection: NOW })
+    const r = await queued(h, () => h.handler(change[0], { sessionId: 'root', ...change[1] }))
+    assert.deepEqual(r.args, { prompt: 'x' })
+    assert.deepEqual(r.picks, [B])
+  }
+})
+
+test('a waiting call fails clearly when its model is removed from the settings', async () => {
+  const selection = { enabled: true, allowedModels: [A, B] }
+  const h = await harness({ defaultEnabled: true, defaultModels: [B] }, { policy: [A], selection })
+  await assert.rejects(queued(h, () => { selection.allowedModels = [A] }), /was removed from the allowed subagent models while this call waited/)
+})
+
+test('a failed call does not say what the subagent runs on', async () => {
+  const h = await harness({ defaultEnabled: true }, { policy: [A] })
+  const e = exec(h.root, { prompt: 'x', provider: 'x', model: 'y' })
+  const failed = { isError: true, content: [{ type: 'text', text: 'Error: depth' }] }
+  const result = await h.run('tools/execute', e, async () => failed)
+  assert.deepEqual(await h.run('tools/post-execute', e, result, async () => ({ kind: 'accept' })), { kind: 'accept' })
+})
+
+test('clearing an ignored model is not a choice to have none', async () => {
+  const h = await harness({ defaultModels: [C] }, { policy: [A] })
+  const dropped = (await h.handler('dropStale', { sessionId: 'root' })).value
+  assert.deepEqual([dropped.models, dropped.stale], [[], []])
+  assert.deepEqual((await h.handler('setEnabled', { sessionId: 'root', enabled: true })).value.models, [A])
+  // Nothing ignored: an emptied list stays the user's choice.
+  await h.handler('setModels', { sessionId: 'root', models: [] })
+  assert.deepEqual((await h.handler('dropStale', { sessionId: 'root' })).value.models, [])
+})
+
+test('an effort the model stops reporting is no longer sent', async () => {
+  const models = { 'opencode/deepseek-v4.1-flash': EFFORTS }
+  const h = await harness({ defaultEnabled: true }, { policy: [A], models })
+  await h.handler('setEffort', { sessionId: 'root', ...A, effort: 'high' })
+  const realNow = Date.now
+  try {
+    // A failed read keeps the last list, so the effort stays.
+    delete models['opencode/deepseek-v4.1-flash']
+    Date.now = () => realNow() + 61_000
+    assert.deepEqual(await runExec(h, exec(h.root, { prompt: 'x' })), { prompt: 'x', ...A, reasoning_effort: 'high' })
+    models['opencode/deepseek-v4.1-flash'] = {}
+    Date.now = () => realNow() + 122_000
+    assert.deepEqual(await runExec(h, exec(h.root, { prompt: 'x' })), { prompt: 'x', ...A })
+    assert.deepEqual((await h.handler('status', { sessionId: 'root' })).value.efforts, {})
+  } finally {
+    Date.now = realNow
+  }
+})
+
+test('a slow effort lookup does not hold up calls or the chip', async () => {
+  let answer
+  const h = await harness(
+    { defaultEnabled: true, defaultModels: [{ ...A, reasoningEffort: 'high' }] },
+    { policy: [A], models: { 'opencode/deepseek-v4.1-flash': new Promise((r) => { answer = r }) } },
+  )
+  const start = Date.now()
+  assert.deepEqual(await runExec(h, exec(h.root, { prompt: 'x' })), { prompt: 'x', ...A })
+  assert.equal((await h.handler('status', { sessionId: 'root' })).ok, true)
+  assert.ok(Date.now() - start < 2_000, 'neither waits for the 5 second lookup limit')
+  answer(EFFORTS)
+  await new Promise((r) => setTimeout(r, 0))
+  assert.deepEqual(await runExec(h, exec(h.root, { prompt: 'x' })), { prompt: 'x', ...A, reasoning_effort: 'high' })
 })
